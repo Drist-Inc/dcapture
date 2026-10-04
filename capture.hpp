@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace driscord::media {
 
@@ -47,6 +48,11 @@ public:
         int stride,
         int64_t timestamp_us);
     void set_preview_enabled(bool enabled);
+
+    [[nodiscard]] static bool portal_available();
+    [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
+    [[nodiscard]] static DesktopCaptureThumbnail thumbnail(
+        DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height);
 
 private:
     friend class ScreenSession;

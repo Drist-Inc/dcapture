@@ -114,55 +114,13 @@ namespace {
 
 }
 
-void ScreenStatsTracker::set_binding(
-    std::string mid, std::optional<std::string> peer_id)
+void ScreenStatsTracker::forget(const std::string& peer_id)
 {
-    const auto old = bindings_.find(mid);
-    const bool changed = old == bindings_.end()
-        ? peer_id.has_value()
-        : !peer_id || old->second != *peer_id;
-    if (!changed) {
-        return;
-    }
-
-    if (old != bindings_.end()) {
-        cache_by_peer_.erase(old->second);
-    }
-    if (peer_id) {
-        cache_by_peer_.erase(*peer_id);
-        bindings_[std::move(mid)] = std::move(*peer_id);
-    } else {
-        bindings_.erase(old);
-    }
-}
-
-void ScreenStatsTracker::set_watched(std::string peer_id, bool watched)
-{
-    if (watched) {
-        watched_peers_.insert(std::move(peer_id));
-    } else {
-        watched_peers_.erase(peer_id);
-        cache_by_peer_.erase(peer_id);
-    }
-}
-
-void ScreenStatsTracker::clear_watched()
-{
-    watched_peers_.clear();
-    cache_by_peer_.clear();
-}
-
-void ScreenStatsTracker::remove_peer(std::string_view peer_id)
-{
-    const std::string peer(peer_id);
-    watched_peers_.erase(peer);
-    cache_by_peer_.erase(peer);
-    std::erase_if(bindings_, [&peer](const auto& binding) { return binding.second == peer; });
+    cache_by_peer_.erase(peer_id);
 }
 
 void ScreenStatsTracker::reset_session()
 {
-    bindings_.clear();
     cache_by_peer_.clear();
     request_in_flight_ = false;
     ++session_generation_;
@@ -191,23 +149,26 @@ void ScreenStatsTracker::request_failed(uint64_t session_generation)
     }
 }
 
-void ScreenStatsTracker::consume(SessionStats stats,
+void ScreenStatsTracker::consume(const SessionStats& stats,
     uint64_t session_generation,
+    const Bindings& bindings,
+    const Peers& watched,
     TimePoint now)
 {
     if (session_generation != session_generation_) {
         return;
     }
-    for (const auto& peer : watched_peers_) {
-        update_peer(peer, stats, now, cache_by_peer_[peer]);
+    for (const auto& peer : watched) {
+        update_peer(peer, stats, bindings, now, cache_by_peer_[peer]);
     }
     request_in_flight_ = false;
 }
 
-void ScreenStatsTracker::update_peer(std::string_view peer_id,
+void ScreenStatsTracker::update_peer(const std::string& peer_id,
     const SessionStats& stats,
+    const Bindings& bindings,
     TimePoint now,
-    Cache& cache) const
+    Cache& cache)
 {
     if (stale(cache.sampled_at, now)) {
         cache = Cache { };
@@ -220,8 +181,8 @@ void ScreenStatsTracker::update_peer(std::string_view peer_id,
     Gained video;
     Gained audio;
     for (const auto& inbound : stats.inbound) {
-        const auto binding = bindings_.find(inbound.mid);
-        if (binding == bindings_.end() || binding->second != peer_id) {
+        const auto binding = bindings.find(inbound.mid);
+        if (binding == bindings.end() || binding->second != peer_id) {
             continue;
         }
         streams.push_back(inbound);

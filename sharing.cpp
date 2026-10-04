@@ -103,14 +103,14 @@ void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height)
     worker_.schedule([this, thumbnail_width, thumbnail_height] {
         CaptureTargetsListed listed;
         const auto list = [&listed](DesktopCaptureKind kind) {
-            for (auto& source : ScreenSession::list_desktop_sources(kind)) {
+            for (auto& source : ScreenCapture::sources(kind)) {
                 listed.video.push_back({
                     .selection = { .kind = kind, .id = source.id },
                     .title = std::move(source.title),
                 });
             }
         };
-        if (ScreenSession::desktop_portal_available()) {
+        if (ScreenCapture::portal_available()) {
             list(DesktopCaptureKind::Portal);
         } else {
             list(DesktopCaptureKind::Screen);
@@ -154,7 +154,7 @@ void ScreenSharing::answer_thumbnail(CaptureSelection selection, int max_width, 
     CaptureThumbnailGrabbed grabbed { .selection = selection, .thumbnail = { } };
     if (!overtaken) {
         grabbed.thumbnail
-            = ScreenSession::grab_desktop_thumbnail(selection.kind, selection.id, max_width, max_height);
+            = ScreenCapture::thumbnail(selection.kind, selection.id, max_width, max_height);
     }
     std::scoped_lock lock(mutex_);
     emit_locked(std::move(grabbed));

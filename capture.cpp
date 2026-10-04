@@ -51,7 +51,7 @@ ScreenCapture::Impl::~Impl()
 
 webrtc::scoped_refptr<webrtc::VideoTrackInterface> ScreenCapture::Impl::preview_track_locked()
 {
-    if (!preview_track && runtime && runtime->factory) {
+    if (!preview_track) {
         auto proxied = webrtc::CreateVideoTrackSourceProxy(
             runtime->signaling_thread.get(), runtime->worker_thread.get(), source.get());
         preview_track = runtime->factory->CreateVideoTrack(proxied, "driscord-screen-preview");
@@ -117,6 +117,22 @@ void ScreenCapture::set_preview_enabled(bool enabled)
     } else {
         impl_->preview_sink.clear();
     }
+}
+
+bool ScreenCapture::portal_available()
+{
+    return detail::DesktopVideoSource::portal_available();
+}
+
+std::vector<DesktopCaptureSource> ScreenCapture::sources(DesktopCaptureKind kind)
+{
+    return detail::DesktopVideoSource::sources(kind);
+}
+
+DesktopCaptureThumbnail ScreenCapture::thumbnail(
+    DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height)
+{
+    return detail::DesktopVideoSource::grab_thumbnail(kind, source_id, max_width, max_height);
 }
 
 detail::DesktopVideoSource* ScreenCapture::shared_source() const noexcept

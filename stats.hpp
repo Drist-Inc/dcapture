@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -25,20 +24,20 @@ public:
         uint64_t session_generation = 0;
     };
 
-    void set_binding(
-        std::string mid, std::optional<std::string> peer_id);
-    void set_watched(std::string peer_id, bool watched);
-    void clear_watched();
-    void remove_peer(std::string_view peer_id);
+    using Bindings = std::unordered_map<std::string, std::string>;
+    using Peers = std::unordered_set<std::string>;
 
+    void forget(const std::string& peer_id);
     void reset_session();
 
     [[nodiscard]] Poll poll(std::string_view peer_id,
         bool session_available,
         TimePoint now = std::chrono::steady_clock::now());
     void request_failed(uint64_t session_generation);
-    void consume(SessionStats stats,
+    void consume(const SessionStats& stats,
         uint64_t session_generation,
+        const Bindings& bindings,
+        const Peers& watched,
         TimePoint now = std::chrono::steady_clock::now());
 
 private:
@@ -48,13 +47,12 @@ private:
         std::optional<TimePoint> sampled_at;
     };
 
-    void update_peer(std::string_view peer_id,
+    static void update_peer(const std::string& peer_id,
         const SessionStats& stats,
+        const Bindings& bindings,
         TimePoint now,
-        Cache& cache) const;
+        Cache& cache);
 
-    std::unordered_map<std::string, std::string> bindings_;
-    std::unordered_set<std::string> watched_peers_;
     std::unordered_map<std::string, Cache> cache_by_peer_;
     bool request_in_flight_ = false;
     uint64_t session_generation_ = 0;

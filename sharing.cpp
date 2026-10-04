@@ -98,9 +98,9 @@ void ScreenSharing::set_local_preview_enabled(bool enabled)
     });
 }
 
-void ScreenSharing::refresh_targets()
+void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height)
 {
-    worker_.schedule([this] {
+    worker_.schedule([this, thumbnail_width, thumbnail_height] {
         CaptureTargetsListed listed;
         const auto list = [&listed](DesktopCaptureKind kind) {
             for (auto& source : ScreenSession::list_desktop_sources(kind)) {
@@ -117,8 +117,22 @@ void ScreenSharing::refresh_targets()
             list(DesktopCaptureKind::Window);
         }
         listed.audio = SystemAudioCapture::list_sinks();
+        std::vector<CaptureSelection> pictured;
+        if (thumbnail_width > 0 && thumbnail_height > 0) {
+            for (const auto& target : listed.video) {
+                // The portal's picker has no picture before it is chosen.
+                if (target.selection.kind != DesktopCaptureKind::Portal) {
+                    pictured.push_back(target.selection);
+                }
+            }
+        }
         std::scoped_lock lock(mutex_);
         emit_locked(std::move(listed));
+        for (const auto& selection : pictured) {
+            worker_.schedule([this, selection, thumbnail_width, thumbnail_height, asked_after = requests_.latest()] {
+                answer_thumbnail(selection, thumbnail_width, thumbnail_height, asked_after);
+            });
+        }
     });
 }
 
@@ -262,6 +276,18 @@ void ScreenSharing::set_window_capture_method(WindowCaptureMethod method)
 {
     std::scoped_lock lock(mutex_);
     window_capture_method_ = method;
+}
+
+int ScreenSharing::default_fps() const
+{
+    std::scoped_lock lock(mutex_);
+    return default_fps_;
+}
+
+void ScreenSharing::set_default_fps(int fps)
+{
+    std::scoped_lock lock(mutex_);
+    default_fps_ = fps;
 }
 
 ScreenSharing::Outgoing ScreenSharing::outgoing() const

@@ -21,6 +21,8 @@ namespace driscord::media {
 
 class WebRtcRuntime;
 
+inline constexpr int kDefaultScreenFps = 60;
+
 struct SharingRequest {
     CaptureSelection selection;
     int max_width = 0;
@@ -77,13 +79,15 @@ public:
     uint64_t request_start(SharingRequest request);
     void request_stop();
     void set_local_preview_enabled(bool enabled);
-    void refresh_targets();
+    void refresh_targets(int thumbnail_width = 0, int thumbnail_height = 0);
     void request_thumbnail(CaptureSelection selection, int max_width, int max_height);
 
     [[nodiscard]] bool active() const;
     [[nodiscard]] bool paused() const;
     [[nodiscard]] WindowCaptureMethod window_capture_method() const;
     void set_window_capture_method(WindowCaptureMethod method);
+    [[nodiscard]] int default_fps() const;
+    void set_default_fps(int fps);
 
     [[nodiscard]] Outgoing outgoing() const;
     [[nodiscard]] const ScreenCapture& capture() const { return capture_; }
@@ -106,6 +110,7 @@ private:
     SharingState state_;
     std::unique_ptr<SystemAudioCapture> system_audio_;
     WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
+    int default_fps_ = kDefaultScreenFps;
     bool preview_enabled_ = false;
     SystemAudioFramer framer_;
     std::atomic<uint64_t> refused_audio_frames_ { 0 };

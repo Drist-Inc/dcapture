@@ -18,14 +18,12 @@ namespace {
 
     using TimePoint = ScreenStatsTracker::TimePoint;
 
-    // W3C jitterBuffer{,Target}Delay are sums over what the buffer emitted.
     struct JitterBuffer {
         uint64_t emitted_count = 0;
         double delay_seconds = 0.0;
         double target_delay_seconds = 0.0;
     };
 
-    // What one kind of a peer's streams gained since the previous sample.
     struct Gained {
         uint64_t packets_received = 0;
         uint64_t bytes_received = 0;
@@ -52,7 +50,6 @@ namespace {
         }
     };
 
-    // A counter that went back (a stream that started over) gained nothing.
     template <typename Row, typename Field>
     auto gain(const Row& current, const Row& previous, Field field)
     {
@@ -61,7 +58,6 @@ namespace {
         return now >= before ? now - before : decltype(now) { 0 };
     }
 
-    // A buffer that emitted nothing in the interval measured no delay.
     Gained interval(const InboundRtpStream& current, const InboundRtpStream& previous)
     {
         Gained gained;
@@ -111,8 +107,6 @@ namespace {
         };
     }
 
-    // Numbers nobody asked for in kStaleAfter belong to a pause: the next
-    // sample starts over rather than average over it.
     bool stale(const std::optional<TimePoint>& sampled_at, TimePoint now)
     {
         return sampled_at && now - *sampled_at > ScreenStatsTracker::kStaleAfter;
@@ -210,9 +204,6 @@ void ScreenStatsTracker::consume(SessionStats stats,
     request_in_flight_ = false;
 }
 
-// The first sample of a peer, after its binding changed or a pause, only
-// starts the interval the next one measures; a peer none of whose streams
-// the stats carry has nothing to measure.
 void ScreenStatsTracker::update_peer(std::string_view peer_id,
     const SessionStats& stats,
     TimePoint now,

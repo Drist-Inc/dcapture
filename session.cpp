@@ -32,8 +32,6 @@ struct ScreenSession::Impl final
     std::shared_ptr<WebRtcRuntime::Impl> runtime;
     const ScreenSessionConfig config;
     const ScreenSessionCallbacks callbacks;
-    // A capture the call shares, which outlives this session; null when the
-    // session captures on its own.
     const webrtc::scoped_refptr<detail::DesktopVideoSource> shared_source;
     const std::shared_ptr<detail::PeerConnectionCore> connection;
 
@@ -59,8 +57,6 @@ struct ScreenSession::Impl final
         , config(config_value)
         , callbacks(std::move(callbacks_value))
         , shared_source(std::move(shared_source_value))
-        // OnTrack runs on the signaling thread and stops once close() has
-        // closed the PeerConnection, which ~Impl does; `this` outlives it.
         , connection(std::make_shared<detail::PeerConnectionCore>("screen",
               detail::PeerConnectionCore::Callbacks {
                   .on_offer = callbacks.on_offer,

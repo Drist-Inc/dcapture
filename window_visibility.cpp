@@ -18,7 +18,6 @@ namespace driscord::media::detail {
 #if defined(WEBRTC_USE_X11)
 
 struct WindowVisibility::Impl {
-    // Null without an X server to talk to.
     webrtc::scoped_refptr<webrtc::SharedXDisplay> display
         = webrtc::SharedXDisplay::CreateDefault();
 

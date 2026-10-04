@@ -8,18 +8,6 @@
 
 namespace driscord::media {
 
-// Our share as the application asks for it. A start, a stop, the preview,
-// the lists of what can be shared and their thumbnails each take their time
-// (the window system, the sound server, the capturer), so they run on the
-// worker, one request at a time and in the order asked. A start, a listing
-// and a thumbnail are each answered by one SharingEvent, and every change of
-// the share (on, off, paused, live) is a SharingChanged: queued under mutex_
-// while the change is made, so they keep its order, and delivered by the
-// worker, never on the caller's thread nor under a lock.
-//
-// The latest start or stop decides: a start that a later one overtook opens
-// nothing, nor does a thumbnail asked before it grab anything, since the
-// dialog it was for has gone live or closed.
 ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks, Hooks hooks)
     : runtime_(runtime)
     , callbacks_(std::move(callbacks))
@@ -61,8 +49,6 @@ ScreenSharing::~ScreenSharing()
     shutdown();
 }
 
-// Nothing is answered from here on, and nobody hears the share end: the
-// connections are gone or going, and so is the application.
 void ScreenSharing::shutdown()
 {
     worker_.stop();
@@ -112,8 +98,6 @@ void ScreenSharing::set_local_preview_enabled(bool enabled)
     });
 }
 
-// Under the portal (Wayland) the system's picker chooses after the start:
-// it is the only target there is.
 void ScreenSharing::refresh_targets()
 {
     worker_.schedule([this] {

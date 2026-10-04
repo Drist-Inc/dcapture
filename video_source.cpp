@@ -37,8 +37,6 @@ namespace {
         int height = 0;
     };
 
-    // Largest size with the source's aspect ratio that fits the bounds;
-    // never upscales.
     FrameSize fit_within(int width, int height, int max_width, int max_height)
     {
         const double scale = std::min({ 1.0,
@@ -64,10 +62,6 @@ namespace {
     }
 
 #if defined(WEBRTC_USE_PIPEWIRE)
-    // The portal answers through GDBus, which dispatches async results and
-    // signals on the thread-default GMainContext of the thread that made the
-    // call. The capture thread owns one and pumps it between frames, so the
-    // portal depends on neither Qt's GLib dispatcher nor another thread.
     class CaptureThreadContext final {
     public:
         CaptureThreadContext()
@@ -76,8 +70,6 @@ namespace {
             g_main_context_push_thread_default(context_);
         }
 
-        // Declared before the capturer, so this runs after it is gone: the
-        // calls it cancelled still complete here and release what they hold.
         ~CaptureThreadContext()
         {
             dispatch_pending();
@@ -98,8 +90,6 @@ namespace {
         GMainContext* context_;
     };
 #elif defined(WEBRTC_WIN)
-    // Windows Graphics Capture wants COM on the thread that captures; like
-    // the GLib context above, this outlives the capturer.
     class CaptureThreadContext final {
     public:
         CaptureThreadContext()
@@ -274,7 +264,6 @@ void DesktopVideoSource::emit(
             .build());
 }
 
-// A viewer who joins while the window is away gets a key frame of it too.
 void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us)
 {
     webrtc::scoped_refptr<webrtc::I420Buffer> held;
@@ -570,8 +559,6 @@ void DesktopVideoSource::stop_capture() noexcept
     held_frame_ = nullptr;
 }
 
-// Once per capture, on the capture thread: the next round captures the
-// window with GDI instead.
 bool DesktopVideoSource::request_gdi_fallback()
 {
     switch (gdi_fallback_) {

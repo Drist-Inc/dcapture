@@ -116,7 +116,7 @@ struct ScreenSession::Impl final
         }
 
         auto new_pc = connection->create(*runtime->factory,
-            runtime->signaling_thread.get(), runtime->current_ice_servers());
+            runtime->signaling_thread.get(), config.ice_servers);
         if (!new_pc) {
             return false;
         }

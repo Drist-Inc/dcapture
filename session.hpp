@@ -85,6 +85,7 @@ struct ScreenSessionConfig {
     int max_video_bitrate_bps = stream_defaults::kScreenVideoBitrateBps;
     int start_video_bitrate_bps = stream_defaults::kScreenStartBitrateBps;
     int max_system_audio_bitrate_bps = stream_defaults::kSystemAudioBitrateBps;
+    std::vector<IceServerConfig> ice_servers { };
 };
 
 struct ScreenSessionCallbacks {

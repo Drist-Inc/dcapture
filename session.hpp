@@ -1,5 +1,6 @@
 #pragma once
 
+#include "api/gen/schemas.hpp"
 #include "config.hpp"
 #include "media/stats.hpp"
 #include "media/types.hpp"
@@ -81,7 +82,7 @@ struct ScreenSessionConfig {
     bool sharing_enabled = false;
     bool system_audio_enabled = false;
     int max_video_bitrate_bps = stream_defaults::kScreenVideoBitrateBps;
-    std::vector<IceServerConfig> ice_servers { };
+    std::vector<handlers::IceServer> ice_servers { };
 };
 
 struct ScreenSessionCallbacks {

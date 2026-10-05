@@ -466,13 +466,6 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
     max_height_ = max_height;
     capture_state_ = CaptureState::Running;
     hold_ = CaptureHold(CaptureHold::Clock::now());
-#if defined(RTC_ENABLE_WIN_WGC)
-    gdi_fallback_ = kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc
-        ? GdiFallback::Available
-        : GdiFallback::Unavailable;
-#else
-    gdi_fallback_ = GdiFallback::Unavailable;
-#endif
     auto ready = std::make_shared<std::promise<bool>>();
     auto ready_result = ready->get_future();
     {
@@ -489,6 +482,36 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                 };
                 try {
                     CaptureThreadContext thread_context;
+#if defined(_WIN32)
+                    struct WindowCaptureCallback final : webrtc::DesktopCapturer::Callback {
+                        enum class Fallback { Unavailable,
+                            Available,
+                            Requested };
+                        DesktopVideoSource& source;
+                        Fallback fallback = Fallback::Unavailable;
+
+                        explicit WindowCaptureCallback(DesktopVideoSource& value)
+                            : source(value)
+                        {
+                        }
+
+                        void OnCaptureResult(webrtc::DesktopCapturer::Result result,
+                            std::unique_ptr<webrtc::DesktopFrame> frame) override
+                        {
+                            if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT
+                                && fallback == Fallback::Available) {
+                                fallback = Fallback::Requested;
+                                return;
+                            }
+                            source.OnCaptureResult(result, std::move(frame));
+                        }
+                    } callback(*this);
+#if defined(RTC_ENABLE_WIN_WGC)
+                    if (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc) {
+                        callback.fallback = WindowCaptureCallback::Fallback::Available;
+                    }
+#endif
+#endif
                     auto capturer = make_capturer(kind, window_method);
                     if (!capturer) {
                         signal_ready(false);
@@ -501,7 +524,11 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                         return;
                     }
                     capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
+#if defined(_WIN32)
+                    capturer->Start(&callback);
+#else
                     capturer->Start(this);
+#endif
                     signal_ready(true);
 #if defined(WEBRTC_USE_X11)
                     webrtc::scoped_refptr<webrtc::SharedXDisplay> display;
@@ -513,7 +540,9 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                     auto deadline = std::chrono::steady_clock::now();
                     while (capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused) {
                         thread_context.dispatch_pending();
-                        if (take_gdi_fallback()) {
+#if defined(_WIN32)
+                        if (callback.fallback == WindowCaptureCallback::Fallback::Requested) {
+                            callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
                             LOG_WARNING() << "Windows Graphics Capture failed; "
                                              "capturing the window with GDI";
                             capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
@@ -524,8 +553,9 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                                 break;
                             }
                             capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-                            capturer->Start(this);
+                            capturer->Start(&callback);
                         }
+#endif
                         const auto now = CaptureHold::Clock::now();
                         if (kind == DesktopCaptureKind::Window && window_hidden(native_id
 #if defined(WEBRTC_USE_X11)
@@ -590,35 +620,6 @@ void DesktopVideoSource::stop_capture() noexcept
     held_frame_ = nullptr;
 }
 
-bool DesktopVideoSource::request_gdi_fallback()
-{
-    switch (gdi_fallback_) {
-    case GdiFallback::Available:
-        gdi_fallback_ = GdiFallback::Requested;
-        return true;
-    case GdiFallback::Unavailable:
-    case GdiFallback::Requested:
-        return false;
-    }
-    LOG_ERROR() << "Desktop capture: unknown GDI fallback " << static_cast<int>(gdi_fallback_);
-    return false;
-}
-
-bool DesktopVideoSource::take_gdi_fallback()
-{
-    switch (gdi_fallback_) {
-    case GdiFallback::Unavailable:
-    case GdiFallback::Available:
-        return false;
-    case GdiFallback::Requested:
-        gdi_fallback_ = GdiFallback::Unavailable;
-        return true;
-    }
-    LOG_ERROR() << "Desktop capture: unknown GDI fallback " << static_cast<int>(gdi_fallback_);
-    gdi_fallback_ = GdiFallback::Unavailable;
-    return false;
-}
-
 bool DesktopVideoSource::capture_failed() const noexcept
 {
     const auto current = capture_state_.load();
@@ -637,9 +638,6 @@ void DesktopVideoSource::OnCaptureResult(
     std::unique_ptr<webrtc::DesktopFrame> frame)
 {
     if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
-        if (request_gdi_fallback()) {
-            return;
-        }
         auto previous = capture_state_.load();
         while (!capture_state_.compare_exchange_weak(previous,
             previous == CaptureState::Stopped || previous == CaptureState::StoppedFailed

@@ -74,12 +74,6 @@ public:
     std::optional<bool> needs_denoising() const override;
 
 private:
-    enum class GdiFallback {
-        Unavailable,
-        Available,
-        Requested,
-    };
-
     struct Adaptation {
         int width = 0;
         int height = 0;
@@ -100,8 +94,6 @@ private:
         const Adaptation& adaptation,
         int64_t timestamp_us);
     void repeat_held_frame(int64_t timestamp_us);
-    [[nodiscard]] bool request_gdi_fallback();
-    [[nodiscard]] bool take_gdi_fallback();
 
     const ErrorCallback on_error_;
     const EndedCallback on_capture_ended_;
@@ -115,7 +107,6 @@ private:
     std::mutex held_mutex_;
     webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
     CaptureHold hold_ { CaptureHold::Clock::now() };
-    GdiFallback gdi_fallback_ = GdiFallback::Unavailable;
 };
 
 }

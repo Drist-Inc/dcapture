@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace driscord::media::detail {
@@ -98,13 +99,11 @@ private:
     const ErrorCallback on_error_;
     const EndedCallback on_capture_ended_;
     const PausedCallback on_capture_paused_;
-    std::mutex capture_mutex_;
+    std::mutex mutex_;
     std::thread capture_thread_;
     std::atomic<CaptureState> capture_state_ { CaptureState::Stopped };
-    std::atomic<int> max_width_ { 0 };
-    std::atomic<int> max_height_ { 0 };
+    std::pair<int, int> max_resolution_ { 0, 0 };
     webrtc::VideoFrameBufferPool buffer_pool_;
-    std::mutex held_mutex_;
     webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
     CaptureHold hold_ { CaptureHold::Clock::now() };
 };

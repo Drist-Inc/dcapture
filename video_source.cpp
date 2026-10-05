@@ -214,8 +214,12 @@ bool DesktopVideoSource::submit_bgra(std::span<const uint8_t> bgra,
         return false;
     }
 
-    const int max_width = max_width_;
-    const int max_height = max_height_;
+    std::pair<int, int> limits;
+    {
+        std::scoped_lock lock(mutex_);
+        limits = max_resolution_;
+    }
+    const auto [max_width, max_height] = limits;
     std::vector<uint8_t> constrained;
     if (max_width > 0 && max_height > 0
         && (width > max_width || height > max_height)) {
@@ -250,7 +254,7 @@ bool DesktopVideoSource::submit_bgra(std::span<const uint8_t> bgra,
         return false;
     }
     {
-        std::scoped_lock lock(held_mutex_);
+        std::scoped_lock lock(mutex_);
         held_frame_ = input;
     }
     emit(input, *adaptation, timestamp_us);
@@ -302,7 +306,7 @@ void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us)
 {
     webrtc::scoped_refptr<webrtc::I420Buffer> held;
     {
-        std::scoped_lock lock(held_mutex_);
+        std::scoped_lock lock(mutex_);
         held = held_frame_;
     }
     if (!held) {
@@ -462,14 +466,13 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
     }
 
     stop_capture();
-    max_width_ = max_width;
-    max_height_ = max_height;
     capture_state_ = CaptureState::Running;
     hold_ = CaptureHold(CaptureHold::Clock::now());
     auto ready = std::make_shared<std::promise<bool>>();
     auto ready_result = ready->get_future();
     {
-        std::scoped_lock lock(capture_mutex_);
+        std::scoped_lock lock(mutex_);
+        max_resolution_ = { max_width, max_height };
         capture_thread_ = std::thread(
             [this, kind, native_id = *native_id, max_fps, window_method,
                 ready]() {
@@ -603,7 +606,7 @@ void DesktopVideoSource::stop_capture() noexcept
 {
     std::thread old;
     {
-        std::scoped_lock lock(capture_mutex_);
+        std::scoped_lock lock(mutex_);
         const auto previous = capture_state_.exchange(CaptureState::Stopped);
         if (previous == CaptureState::Failed || previous == CaptureState::FailedPaused
             || previous == CaptureState::StoppedFailed) {
@@ -614,9 +617,8 @@ void DesktopVideoSource::stop_capture() noexcept
     if (old.joinable()) {
         old.join();
     }
-    max_width_ = 0;
-    max_height_ = 0;
-    std::scoped_lock lock(held_mutex_);
+    std::scoped_lock lock(mutex_);
+    max_resolution_ = { 0, 0 };
     held_frame_ = nullptr;
 }
 

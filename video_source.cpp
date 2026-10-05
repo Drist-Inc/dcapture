@@ -464,9 +464,7 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
     stop_capture();
     max_width_ = max_width;
     max_height_ = max_height;
-    capture_failed_ = false;
-    capture_paused_ = false;
-    capture_stop_ = false;
+    capture_state_ = CaptureState::Running;
     hold_ = CaptureHold(CaptureHold::Clock::now());
 #if defined(RTC_ENABLE_WIN_WGC)
     gdi_fallback_ = kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc
@@ -513,7 +511,7 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                     const auto interval
                         = std::chrono::microseconds(1'000'000 / max_fps);
                     auto deadline = std::chrono::steady_clock::now();
-                    while (!capture_stop_ && !capture_failed_) {
+                    while (capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused) {
                         thread_context.dispatch_pending();
                         if (take_gdi_fallback()) {
                             LOG_WARNING() << "Windows Graphics Capture failed; "
@@ -542,11 +540,12 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                         if (hold_.should_repeat(now)) {
                             repeat_held_frame(webrtc::TimeMicros());
                         }
-                        if (const bool paused = hold_.paused(); paused != capture_paused_) {
-                            capture_paused_ = paused;
-                            if (on_capture_paused_) {
-                                on_capture_paused_(paused);
-                            }
+                        const bool paused = hold_.paused();
+                        auto previous = paused ? CaptureState::Running : CaptureState::Paused;
+                        if (capture_state_.compare_exchange_strong(previous,
+                                paused ? CaptureState::Paused : CaptureState::Running)
+                            && on_capture_paused_) {
+                            on_capture_paused_(paused);
                         }
                         deadline = std::max(deadline + interval,
                             std::chrono::steady_clock::now());
@@ -575,7 +574,11 @@ void DesktopVideoSource::stop_capture() noexcept
     std::thread old;
     {
         std::scoped_lock lock(capture_mutex_);
-        capture_stop_ = true;
+        const auto previous = capture_state_.exchange(CaptureState::Stopped);
+        if (previous == CaptureState::Failed || previous == CaptureState::FailedPaused
+            || previous == CaptureState::StoppedFailed) {
+            capture_state_ = CaptureState::StoppedFailed;
+        }
         old = std::move(capture_thread_);
     }
     if (old.joinable()) {
@@ -583,7 +586,6 @@ void DesktopVideoSource::stop_capture() noexcept
     }
     max_width_ = 0;
     max_height_ = 0;
-    capture_paused_ = false;
     std::scoped_lock lock(held_mutex_);
     held_frame_ = nullptr;
 }
@@ -619,12 +621,15 @@ bool DesktopVideoSource::take_gdi_fallback()
 
 bool DesktopVideoSource::capture_failed() const noexcept
 {
-    return capture_failed_;
+    const auto current = capture_state_.load();
+    return current == CaptureState::Failed || current == CaptureState::FailedPaused
+        || current == CaptureState::StoppedFailed;
 }
 
 bool DesktopVideoSource::capture_paused() const noexcept
 {
-    return capture_paused_;
+    const auto current = capture_state_.load();
+    return current == CaptureState::Paused || current == CaptureState::FailedPaused;
 }
 
 void DesktopVideoSource::OnCaptureResult(
@@ -635,7 +640,14 @@ void DesktopVideoSource::OnCaptureResult(
         if (request_gdi_fallback()) {
             return;
         }
-        capture_failed_ = true;
+        auto previous = capture_state_.load();
+        while (!capture_state_.compare_exchange_weak(previous,
+            previous == CaptureState::Stopped || previous == CaptureState::StoppedFailed
+                ? CaptureState::StoppedFailed
+                : previous == CaptureState::Paused || previous == CaptureState::FailedPaused
+                ? CaptureState::FailedPaused
+                : CaptureState::Failed)) {
+        }
         report_error("Google WebRTC desktop capture failed permanently");
         if (on_capture_ended_) {
             on_capture_ended_();

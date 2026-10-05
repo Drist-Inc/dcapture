@@ -26,6 +26,15 @@ class DesktopVideoSource
     : public webrtc::AdaptedVideoTrackSource,
       private webrtc::DesktopCapturer::Callback {
 public:
+    enum class CaptureState {
+        Stopped,
+        Running,
+        Paused,
+        Failed,
+        FailedPaused,
+        StoppedFailed,
+    };
+
     using ErrorCallback = std::function<void(std::string)>;
     using EndedCallback = std::function<void()>;
     using PausedCallback = std::function<void(bool paused)>;
@@ -99,9 +108,7 @@ private:
     const PausedCallback on_capture_paused_;
     std::mutex capture_mutex_;
     std::thread capture_thread_;
-    std::atomic<bool> capture_stop_ { false };
-    std::atomic<bool> capture_failed_ { false };
-    std::atomic<bool> capture_paused_ { false };
+    std::atomic<CaptureState> capture_state_ { CaptureState::Stopped };
     std::atomic<int> max_width_ { 0 };
     std::atomic<int> max_height_ { 0 };
     webrtc::VideoFrameBufferPool buffer_pool_;

@@ -33,28 +33,10 @@ enum class WindowCaptureMethod {
 
 inline constexpr WindowCaptureMethod kDefaultWindowCaptureMethod = WindowCaptureMethod::Wgc;
 
-inline std::string_view window_capture_method_name(WindowCaptureMethod method)
-{
-    switch (method) {
-    case WindowCaptureMethod::Wgc:
-        return "wgc";
-    case WindowCaptureMethod::Gdi:
-        return "gdi";
-    }
-    LOG_ERROR() << "Window capture: unknown method " << static_cast<int>(method);
-    return window_capture_method_name(kDefaultWindowCaptureMethod);
-}
+std::string_view window_capture_method_name(WindowCaptureMethod method);
 
-inline std::optional<WindowCaptureMethod> parse_window_capture_method(
-    std::string_view name)
-{
-    for (const auto method : { WindowCaptureMethod::Wgc, WindowCaptureMethod::Gdi }) {
-        if (name == window_capture_method_name(method)) {
-            return method;
-        }
-    }
-    return std::nullopt;
-}
+std::optional<WindowCaptureMethod> parse_window_capture_method(
+    std::string_view name);
 
 struct DesktopCaptureSource {
     int64_t id = 0;

@@ -327,3 +327,12 @@ void ScreenSharing::submit_system_audio(const float* samples, size_t frames, siz
 }
 
 }
+
+namespace driscord::media {
+
+const ScreenCapture& ScreenSharing::capture() const
+{
+    return capture_;
+}
+
+}

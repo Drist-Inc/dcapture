@@ -315,3 +315,30 @@ bool ScreenSession::get_stats(std::function<void(SessionStats)> callback)
 }
 
 }
+
+namespace driscord::media {
+std::string_view window_capture_method_name(WindowCaptureMethod method)
+{
+    switch (method) {
+    case WindowCaptureMethod::Wgc:
+        return "wgc";
+    case WindowCaptureMethod::Gdi:
+        return "gdi";
+    }
+    LOG_ERROR() << "Window capture: unknown method " << static_cast<int>(method);
+    return window_capture_method_name(kDefaultWindowCaptureMethod);
+}
+}
+
+namespace driscord::media {
+std::optional<WindowCaptureMethod> parse_window_capture_method(
+    std::string_view name)
+{
+    for (const auto method : { WindowCaptureMethod::Wgc, WindowCaptureMethod::Gdi }) {
+        if (name == window_capture_method_name(method)) {
+            return method;
+        }
+    }
+    return std::nullopt;
+}
+}

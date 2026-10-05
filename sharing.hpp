@@ -89,7 +89,7 @@ public:
     void set_default_fps(int fps);
 
     [[nodiscard]] Outgoing outgoing() const;
-    [[nodiscard]] const ScreenCapture& capture() const { return capture_; }
+    [[nodiscard]] const ScreenCapture& capture() const;
 
 private:
     void answer_start(uint64_t request, const SharingRequest& sharing);

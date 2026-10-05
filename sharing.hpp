@@ -1,4 +1,5 @@
 #pragma once
+#include "media/types.hpp"
 
 #include "media/audio/system/capture.hpp"
 #include "media/video/screen/capture.hpp"
@@ -50,8 +51,6 @@ struct CaptureThumbnailGrabbed {
 struct SharingChanged {
     SharingState::State state = SharingState::State::Off;
 };
-
-using SharingEvent = std::variant<SharingStartFinished, CaptureTargetsListed, CaptureThumbnailGrabbed, SharingChanged>;
 
 class ScreenSharing final {
 public:

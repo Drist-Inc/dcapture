@@ -150,7 +150,6 @@ struct CaptureThreadContext {
     void dispatch_pending() noexcept { }
 };
 #endif
-
 }
 
 namespace driscord::media::detail {

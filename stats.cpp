@@ -7,106 +7,107 @@
 #include <functional>
 #include <utility>
 
-namespace driscord::media {
 namespace {
+using namespace driscord;
+using namespace driscord::media;
+using TimePoint = ScreenStatsTracker::TimePoint;
 
-    using TimePoint = ScreenStatsTracker::TimePoint;
+struct JitterBuffer {
+    uint64_t emitted_count = 0;
+    double delay_seconds = 0.0;
+    double target_delay_seconds = 0.0;
+};
 
-    struct JitterBuffer {
-        uint64_t emitted_count = 0;
-        double delay_seconds = 0.0;
-        double target_delay_seconds = 0.0;
-    };
+struct Gained {
+    uint64_t packets_received = 0;
+    uint64_t bytes_received = 0;
+    uint64_t packets_lost = 0;
+    uint64_t frames_decoded = 0;
+    uint64_t frames_dropped = 0;
+    uint64_t key_frames_decoded = 0;
+    uint64_t concealed_samples = 0;
+    JitterBuffer buffer;
 
-    struct Gained {
-        uint64_t packets_received = 0;
-        uint64_t bytes_received = 0;
-        uint64_t packets_lost = 0;
-        uint64_t frames_decoded = 0;
-        uint64_t frames_dropped = 0;
-        uint64_t key_frames_decoded = 0;
-        uint64_t concealed_samples = 0;
-        JitterBuffer buffer;
-
-        Gained& operator+=(const Gained& other)
-        {
-            packets_received += other.packets_received;
-            bytes_received += other.bytes_received;
-            packets_lost += other.packets_lost;
-            frames_decoded += other.frames_decoded;
-            frames_dropped += other.frames_dropped;
-            key_frames_decoded += other.key_frames_decoded;
-            concealed_samples += other.concealed_samples;
-            buffer.emitted_count += other.buffer.emitted_count;
-            buffer.delay_seconds += other.buffer.delay_seconds;
-            buffer.target_delay_seconds += other.buffer.target_delay_seconds;
-            return *this;
-        }
-    };
-
-    template <typename Row, typename Field>
-    auto gain(const Row& current, const Row& previous, Field field)
+    Gained& operator+=(const Gained& other)
     {
-        const auto now = std::invoke(field, current);
-        const auto before = std::invoke(field, previous);
-        return now >= before ? now - before : decltype(now) { 0 };
+        packets_received += other.packets_received;
+        bytes_received += other.bytes_received;
+        packets_lost += other.packets_lost;
+        frames_decoded += other.frames_decoded;
+        frames_dropped += other.frames_dropped;
+        key_frames_decoded += other.key_frames_decoded;
+        concealed_samples += other.concealed_samples;
+        buffer.emitted_count += other.buffer.emitted_count;
+        buffer.delay_seconds += other.buffer.delay_seconds;
+        buffer.target_delay_seconds += other.buffer.target_delay_seconds;
+        return *this;
     }
+};
 
-    Gained interval(const InboundRtpStream& current, const InboundRtpStream& previous)
-    {
-        Gained gained;
-        gained.packets_received = gain(current, previous, &InboundRtpStream::packets_received);
-        gained.bytes_received = gain(current, previous, &InboundRtpStream::bytes_received);
-        gained.packets_lost = static_cast<uint64_t>(gain(current, previous, &InboundRtpStream::packets_lost));
-        const auto emitted = gain(current, previous, &InboundRtpStream::jitter_buffer_emitted_count);
-        if (emitted > 0) {
-            gained.buffer = JitterBuffer {
-                .emitted_count = emitted,
-                .delay_seconds = gain(current, previous, &InboundRtpStream::jitter_buffer_delay_seconds),
-                .target_delay_seconds
-                = gain(current, previous, &InboundRtpStream::jitter_buffer_target_delay_seconds),
-            };
-        }
-        utils::Match(
-            current.media,
-            [&](const InboundVideo& video) {
-                if (const auto* before = previous.video()) {
-                    gained.frames_decoded = gain(video, *before, &InboundVideo::frames_decoded);
-                    gained.frames_dropped = gain(video, *before, &InboundVideo::frames_dropped);
-                    gained.key_frames_decoded = gain(video, *before, &InboundVideo::key_frames_decoded);
-                }
-            },
-            [&](const InboundAudio& audio) {
-                if (const auto* before = previous.audio()) {
-                    gained.concealed_samples = gain(audio, *before, &InboundAudio::concealed_samples);
-                }
-            });
-        return gained;
-    }
+template <typename Row, typename Field>
+auto gain(const Row& current, const Row& previous, Field field)
+{
+    const auto now = std::invoke(field, current);
+    const auto before = std::invoke(field, previous);
+    return now >= before ? now - before : decltype(now) { 0 };
+}
 
-    double per_second(uint64_t count, double seconds)
-    {
-        return static_cast<double>(count) / seconds;
-    }
-
-    ScreenStreamStats::Delays delays(const JitterBuffer& buffer)
-    {
-        if (buffer.emitted_count == 0) {
-            return { };
-        }
-        const auto emitted = static_cast<double>(buffer.emitted_count);
-        return {
-            .actual_ms = buffer.delay_seconds * 1000.0 / emitted,
-            .target_ms = buffer.target_delay_seconds * 1000.0 / emitted,
+Gained interval(const InboundRtpStream& current, const InboundRtpStream& previous)
+{
+    Gained gained;
+    gained.packets_received = gain(current, previous, &InboundRtpStream::packets_received);
+    gained.bytes_received = gain(current, previous, &InboundRtpStream::bytes_received);
+    gained.packets_lost = static_cast<uint64_t>(gain(current, previous, &InboundRtpStream::packets_lost));
+    const auto emitted = gain(current, previous, &InboundRtpStream::jitter_buffer_emitted_count);
+    if (emitted > 0) {
+        gained.buffer = JitterBuffer {
+            .emitted_count = emitted,
+            .delay_seconds = gain(current, previous, &InboundRtpStream::jitter_buffer_delay_seconds),
+            .target_delay_seconds
+            = gain(current, previous, &InboundRtpStream::jitter_buffer_target_delay_seconds),
         };
     }
-
-    bool stale(const std::optional<TimePoint>& sampled_at, TimePoint now)
-    {
-        return sampled_at && now - *sampled_at > ScreenStatsTracker::kStaleAfter;
-    }
-
+    utils::Match(
+        current.media,
+        [&](const InboundVideo& video) {
+            if (const auto* before = previous.video()) {
+                gained.frames_decoded = gain(video, *before, &InboundVideo::frames_decoded);
+                gained.frames_dropped = gain(video, *before, &InboundVideo::frames_dropped);
+                gained.key_frames_decoded = gain(video, *before, &InboundVideo::key_frames_decoded);
+            }
+        },
+        [&](const InboundAudio& audio) {
+            if (const auto* before = previous.audio()) {
+                gained.concealed_samples = gain(audio, *before, &InboundAudio::concealed_samples);
+            }
+        });
+    return gained;
 }
+
+double per_second(uint64_t count, double seconds)
+{
+    return static_cast<double>(count) / seconds;
+}
+
+ScreenStreamStats::Delays delays(const JitterBuffer& buffer)
+{
+    if (buffer.emitted_count == 0) {
+        return { };
+    }
+    const auto emitted = static_cast<double>(buffer.emitted_count);
+    return {
+        .actual_ms = buffer.delay_seconds * 1000.0 / emitted,
+        .target_ms = buffer.target_delay_seconds * 1000.0 / emitted,
+    };
+}
+
+bool stale(const std::optional<TimePoint>& sampled_at, TimePoint now)
+{
+    return sampled_at && now - *sampled_at > ScreenStatsTracker::kStaleAfter;
+}
+}
+
+namespace driscord::media {
 
 void ScreenStatsTracker::forget(const std::string& peer_id)
 {

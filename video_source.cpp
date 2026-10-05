@@ -1,7 +1,5 @@
 #include "media/video/screen/video_source.hpp"
 
-#include "media/video/screen/window_visibility.hpp"
-
 #include "utils/log.hpp"
 
 #include "api/video/i420_buffer.h"
@@ -21,6 +19,15 @@
 #include <objbase.h>
 #endif
 
+#if defined(WEBRTC_USE_X11)
+#include "modules/desktop_capture/linux/x11/shared_x_display.h"
+#include "modules/desktop_capture/linux/x11/x_error_trap.h"
+#include <X11/Xlib.h>
+#elif defined(WEBRTC_WIN)
+#include <dwmapi.h>
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -29,96 +36,124 @@
 #include <limits>
 #include <utility>
 
-namespace driscord::media::detail {
 namespace {
+using namespace driscord::media;
+using namespace driscord::media::detail;
 
-    struct FrameSize {
-        int width = 0;
-        int height = 0;
+#if defined(WEBRTC_USE_X11)
+bool window_hidden(int64_t window_id, const webrtc::scoped_refptr<webrtc::SharedXDisplay>& display)
+{
+    if (!display)
+        return false;
+    XWindowAttributes attributes { };
+    webrtc::XErrorTrap error_trap(display->display());
+    const Status found = XGetWindowAttributes(display->display(), static_cast<::Window>(window_id), &attributes);
+    return error_trap.GetLastErrorAndDisable() == 0 && found != 0 && attributes.map_state != IsViewable;
+}
+#elif defined(WEBRTC_WIN)
+bool window_hidden(int64_t window_id)
+{
+    const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(window_id));
+    if (!IsWindow(window))
+        return false;
+    if (IsIconic(window) || !IsWindowVisible(window))
+        return true;
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+#else
+bool window_hidden(int64_t) { return false; }
+#endif
+
+struct FrameSize {
+    int width = 0;
+    int height = 0;
+};
+
+FrameSize fit_within(int width, int height, int max_width, int max_height)
+{
+    const double scale = std::min({ 1.0,
+        static_cast<double>(max_width) / static_cast<double>(width),
+        static_cast<double>(max_height) / static_cast<double>(height) });
+    return {
+        .width = std::max(1,
+            static_cast<int>(std::floor(static_cast<double>(width) * scale))),
+        .height = std::max(1,
+            static_cast<int>(std::floor(static_cast<double>(height) * scale))),
     };
+}
 
-    FrameSize fit_within(int width, int height, int max_width, int max_height)
-    {
-        const double scale = std::min({ 1.0,
-            static_cast<double>(max_width) / static_cast<double>(width),
-            static_cast<double>(max_height) / static_cast<double>(height) });
-        return {
-            .width = std::max(1,
-                static_cast<int>(std::floor(static_cast<double>(width) * scale))),
-            .height = std::max(1,
-                static_cast<int>(std::floor(static_cast<double>(height) * scale))),
-        };
+std::optional<webrtc::DesktopCapturer::SourceId> to_native_source_id(
+    int64_t source_id)
+{
+    const auto native_id
+        = static_cast<webrtc::DesktopCapturer::SourceId>(source_id);
+    if (static_cast<int64_t>(native_id) != source_id) {
+        return std::nullopt;
     }
-
-    std::optional<webrtc::DesktopCapturer::SourceId> to_native_source_id(
-        int64_t source_id)
-    {
-        const auto native_id
-            = static_cast<webrtc::DesktopCapturer::SourceId>(source_id);
-        if (static_cast<int64_t>(native_id) != source_id) {
-            return std::nullopt;
-        }
-        return native_id;
-    }
+    return native_id;
+}
 
 #if defined(WEBRTC_USE_PIPEWIRE)
-    class CaptureThreadContext final {
-    public:
-        CaptureThreadContext()
-            : context_(g_main_context_new())
-        {
-            g_main_context_push_thread_default(context_);
+class CaptureThreadContext final {
+public:
+    CaptureThreadContext()
+        : context_(g_main_context_new())
+    {
+        g_main_context_push_thread_default(context_);
+    }
+
+    ~CaptureThreadContext()
+    {
+        dispatch_pending();
+        g_main_context_pop_thread_default(context_);
+        g_main_context_unref(context_);
+    }
+
+    CaptureThreadContext(const CaptureThreadContext&) = delete;
+    CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
+
+    void dispatch_pending() noexcept
+    {
+        while (g_main_context_iteration(context_, FALSE)) {
         }
+    }
 
-        ~CaptureThreadContext()
-        {
-            dispatch_pending();
-            g_main_context_pop_thread_default(context_);
-            g_main_context_unref(context_);
-        }
-
-        CaptureThreadContext(const CaptureThreadContext&) = delete;
-        CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
-
-        void dispatch_pending() noexcept
-        {
-            while (g_main_context_iteration(context_, FALSE)) {
-            }
-        }
-
-    private:
-        GMainContext* context_;
-    };
+private:
+    GMainContext* context_;
+};
 #elif defined(WEBRTC_WIN)
-    class CaptureThreadContext final {
-    public:
-        CaptureThreadContext()
-            : initialized_(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
-        {
+class CaptureThreadContext final {
+public:
+    CaptureThreadContext()
+        : initialized_(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+    {
+    }
+
+    ~CaptureThreadContext()
+    {
+        if (initialized_) {
+            CoUninitialize();
         }
+    }
 
-        ~CaptureThreadContext()
-        {
-            if (initialized_) {
-                CoUninitialize();
-            }
-        }
+    CaptureThreadContext(const CaptureThreadContext&) = delete;
+    CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
 
-        CaptureThreadContext(const CaptureThreadContext&) = delete;
-        CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
+    void dispatch_pending() noexcept { }
 
-        void dispatch_pending() noexcept { }
-
-    private:
-        bool initialized_;
-    };
+private:
+    bool initialized_;
+};
 #else
-    struct CaptureThreadContext {
-        void dispatch_pending() noexcept { }
-    };
+struct CaptureThreadContext {
+    void dispatch_pending() noexcept { }
+};
 #endif
 
 }
+
+namespace driscord::media::detail {
 
 DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
     EndedCallback on_capture_ended,
@@ -471,10 +506,11 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                     capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
                     capturer->Start(this);
                     signal_ready(true);
-                    std::optional<WindowVisibility> visibility;
-                    if (kind == DesktopCaptureKind::Window) {
-                        visibility.emplace();
-                    }
+#if defined(WEBRTC_USE_X11)
+                    webrtc::scoped_refptr<webrtc::SharedXDisplay> display;
+                    if (kind == DesktopCaptureKind::Window)
+                        display = webrtc::SharedXDisplay::CreateDefault();
+#endif
                     const auto interval
                         = std::chrono::microseconds(1'000'000 / max_fps);
                     auto deadline = std::chrono::steady_clock::now();
@@ -494,7 +530,12 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                             capturer->Start(this);
                         }
                         const auto now = CaptureHold::Clock::now();
-                        if (visibility && visibility->hidden(native_id)) {
+                        if (kind == DesktopCaptureKind::Window && window_hidden(native_id
+#if defined(WEBRTC_USE_X11)
+                                ,
+                                display
+#endif
+                                )) {
                             hold_.on_hidden();
                         } else if (hold_.should_probe(now)) {
                             capturer->CaptureFrame();

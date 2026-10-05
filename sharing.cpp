@@ -32,7 +32,6 @@ ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks, Hooks 
                           return;
                       }
                       {
-                          // A frame still on its way when the share ended.
                           std::scoped_lock lock(mutex_);
                           if (!state_.active() || !preview_enabled_) {
                               return;
@@ -120,7 +119,6 @@ void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height)
         std::vector<CaptureSelection> pictured;
         if (thumbnail_width > 0 && thumbnail_height > 0) {
             for (const auto& target : listed.video) {
-                // The portal's picker has no picture before it is chosen.
                 if (target.selection.kind != DesktopCaptureKind::Portal) {
                     pictured.push_back(target.selection);
                 }
@@ -206,14 +204,11 @@ StartResult ScreenSharing::start(const SharingRequest& request)
         }
     }
     {
-        // Under the lock: a pause the capture reports meanwhile finds the
-        // share on, or was reported before the capture's state is read.
         std::scoped_lock lock(mutex_);
         system_audio_ = std::move(system_audio);
         state_.start(request.share_audio, capture_.paused());
         emit_locked(SharingChanged { state_.state() });
     }
-    // The connections send it before the application hears.
     if (hooks_.on_changed) {
         hooks_.on_changed();
     }
@@ -304,8 +299,6 @@ void ScreenSharing::stop_after_capture_ended()
             return;
         }
     }
-    // A share started after the failure runs a capture that has not
-    // failed; leave that one alone.
     if (!capture_.failed()) {
         return;
     }

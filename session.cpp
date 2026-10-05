@@ -136,9 +136,6 @@ struct ScreenSession::Impl final
         if (!video_sender.ok()) {
             return connection->abandon(new_pc, detail::rtc_error_message("screen video transceiver creation failed", video_sender.error()));
         }
-        // VP8 falls into a drop loop on full-screen scrolling at 60 fps: each
-        // delta frame after a rate-control drop is nearly intra-sized, which
-        // forces the next drop (DRISCORD-31). AV1 and VP9 do not.
         static constexpr std::array<std::string_view, 3> kScreenCodecs {
             "AV1", "VP9", "VP8"
         };
@@ -170,7 +167,6 @@ struct ScreenSession::Impl final
 
     void close() noexcept
     {
-        // The capture goes on for the call's other sessions.
         connection->close([this] {
             std::shared_ptr<detail::RemoteVideoSinks> old_video_sinks;
             std::shared_ptr<detail::RemoteAudioSinks> old_audio_sinks;

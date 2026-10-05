@@ -1,7 +1,5 @@
 #include "media/video/screen/window_visibility.hpp"
 
-// Platform headers stay in this file: Xlib's macros (None, Status, Bool)
-// would leak into every WebRTC header included after them.
 #if defined(WEBRTC_USE_X11)
 #include "modules/desktop_capture/linux/x11/shared_x_display.h"
 #include "modules/desktop_capture/linux/x11/x_error_trap.h"
@@ -30,8 +28,6 @@ struct WindowVisibility::Impl {
         webrtc::XErrorTrap error_trap(display->display());
         const Status found = XGetWindowAttributes(display->display(),
             static_cast<::Window>(window_id), &attributes);
-        // i3 and most other window managers unmap what is on a workspace
-        // that is not shown, as they do a minimized window.
         return error_trap.GetLastErrorAndDisable() == 0 && found != 0
             && attributes.map_state != IsViewable;
     }
@@ -49,7 +45,6 @@ struct WindowVisibility::Impl {
         if (IsIconic(window) || !IsWindowVisible(window)) {
             return true;
         }
-        // A window on another virtual desktop is cloaked.
         DWORD cloaked = 0;
         return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked,
                    sizeof(cloaked)))

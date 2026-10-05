@@ -22,8 +22,6 @@ public:
 
     void start(bool audio, bool capture_paused)
     {
-        // The capture reports a pause as soon as it runs, before the share
-        // is on: a share starts paused when its capture already is.
         state_ = capture_paused ? State::Paused : State::Live;
         audio_ = audio;
     }
@@ -38,8 +36,6 @@ public:
 
     [[nodiscard]] bool follow_capture(bool paused)
     {
-        // Whether the share changed; one that is starting takes the
-        // capture's pause as it starts.
         const auto next = paused ? State::Paused : State::Live;
         switch (state_) {
         case State::Off:
@@ -85,7 +81,6 @@ public:
             return Outgoing::Off;
         case State::Live:
         case State::Paused:
-            // Viewers keep a paused share's last frame.
             return audio_ ? Outgoing::ScreenWithAudio : Outgoing::Screen;
         }
         LOG_ERROR() << "Screen share: unknown state " << static_cast<int>(state_);
@@ -96,7 +91,7 @@ public:
 
 private:
     State state_ = State::Off;
-    bool audio_ = false; // what the share asked for, read while it is on
+    bool audio_ = false;
 };
 
 }

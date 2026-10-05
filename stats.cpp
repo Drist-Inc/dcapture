@@ -1,9 +1,3 @@
-// What a watched stream's numbers say, per second: each sample is measured
-// against the one before it for the same peer, over the time between them,
-// so a rate is what the stream did in that interval and a jitter-buffer
-// delay what the buffer held then, not an average since it was bound. A
-// peer keeps its last sample and the history of its delays until its
-// binding changes, it is no longer watched or nobody asked for a while.
 #include "media/video/screen/stats.hpp"
 
 #include "utils/match.hpp"

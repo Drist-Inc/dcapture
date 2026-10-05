@@ -298,15 +298,12 @@ std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(
         return webrtc::DesktopCapturer::CreateScreenCapturer(options);
     case DesktopCaptureKind::Window:
 #if defined(RTC_ENABLE_WIN_WGC)
-        // Where WGC is unsupported, WebRTC hands out the GDI capturer.
         options.set_allow_wgc_window_capturer(
             window_method == WindowCaptureMethod::Wgc);
 #endif
         return webrtc::DesktopCapturer::CreateWindowCapturer(options);
     case DesktopCaptureKind::Portal:
 #if defined(WEBRTC_USE_PIPEWIRE)
-        // Only here: a PipeWire Screen or Window capturer would open the
-        // picker as well, for every listing and thumbnail.
         options.set_allow_pipewire(true);
         return webrtc::DesktopCapturer::CreateGenericCapturer(options);
 #else
@@ -344,8 +341,6 @@ DesktopCaptureThumbnail DesktopVideoSource::grab_thumbnail(
     int max_height)
 {
     const auto native_id = to_native_source_id(source_id);
-    // Starting a portal capturer opens the picker; there is nothing to show
-    // before the user has chosen.
     if (max_width <= 0 || max_height <= 0 || !native_id
         || kind == DesktopCaptureKind::Portal) {
         return { };
@@ -476,7 +471,6 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                     capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
                     capturer->Start(this);
                     signal_ready(true);
-                    // Only a window can be out of sight.
                     std::optional<WindowVisibility> visibility;
                     if (kind == DesktopCaptureKind::Window) {
                         visibility.emplace();
@@ -500,9 +494,6 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                             capturer->Start(this);
                         }
                         const auto now = CaptureHold::Clock::now();
-                        // Nothing draws a window out of sight: rather than
-                        // capture what it last left behind, keep its last
-                        // live frame going.
                         if (visibility && visibility->hidden(native_id)) {
                             hold_.on_hidden();
                         } else if (hold_.should_probe(now)) {
@@ -511,8 +502,6 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                         if (hold_.should_repeat(now)) {
                             repeat_held_frame(webrtc::TimeMicros());
                         }
-                        // Stored before it is reported: what reads the
-                        // capture on hearing of it finds it paused.
                         if (const bool paused = hold_.paused(); paused != capture_paused_) {
                             capture_paused_ = paused;
                             if (on_capture_paused_) {
@@ -603,9 +592,6 @@ void DesktopVideoSource::OnCaptureResult(
     std::unique_ptr<webrtc::DesktopFrame> frame)
 {
     if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
-        // WGC gives up on a window it has no first frame of, minimized from
-        // the start, and on a D3D failure; a window that is really gone
-        // fails with GDI as well.
         if (request_gdi_fallback()) {
             return;
         }
@@ -622,7 +608,6 @@ void DesktopVideoSource::OnCaptureResult(
         hold_.on_unavailable(CaptureHold::Clock::now());
         return;
     }
-    // X11 and GDI stand a 1x1 frame in for a minimized window.
     if (frame->size().width() <= 1 && frame->size().height() <= 1) {
         hold_.on_hidden();
         return;

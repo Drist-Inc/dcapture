@@ -47,7 +47,9 @@ namespace driscord::media::detail {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:
-                options.set_allow_directx_capturer(true);
+#if defined(RTC_ENABLE_WIN_WGC)
+                options.set_allow_wgc_screen_capturer(window_method == WindowCaptureMethod::Wgc);
+#endif
                 return webrtc::DesktopCapturer::CreateScreenCapturer(options);
             case DesktopCaptureKind::Window:
 #if defined(RTC_ENABLE_WIN_WGC)
@@ -90,11 +92,13 @@ namespace driscord::media::detail {
             }
         } callback(*this);
 #if defined(RTC_ENABLE_WIN_WGC)
-        if (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc) {
+        if (kind == DesktopCaptureKind::Screen ||
+            (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc)) {
             callback.fallback = WindowCaptureCallback::Fallback::Available;
         }
 #endif
-        auto capturer = make_capturer(kind, window_method);
+        auto capturer =
+            make_capturer(kind, kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method);
         if (!capturer) {
             ready(false);
             report_error("Google WebRTC desktop capturer is unavailable");
@@ -112,7 +116,7 @@ namespace driscord::media::detail {
         do {
             if (callback.fallback == WindowCaptureCallback::Fallback::Requested) {
                 callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
-                LOG_WARNING() << "Windows Graphics Capture failed; capturing the window with GDI";
+                LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
                 capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
                 if (!capturer || !capturer->SelectSource(source_id)) {
                     OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);

@@ -12,44 +12,45 @@
 
 namespace driscord::media {
 
-class ScreenStatsTracker final {
-public:
-    using TimePoint = std::chrono::steady_clock::time_point;
+    class ScreenStatsTracker final {
+    public:
+        using TimePoint = std::chrono::steady_clock::time_point;
 
-    static constexpr std::chrono::seconds kStaleAfter { 5 };
+        static constexpr std::chrono::seconds kStaleAfter{5};
 
-    using Bindings = std::unordered_map<std::string, std::string>;
-    using Peers = std::unordered_set<std::string>;
+        using Bindings = std::unordered_map<std::string, std::string>;
+        using Peers = std::unordered_set<std::string>;
 
-    void forget(const std::string& peer_id);
-    void reset_session();
+        void forget(const std::string& peer_id);
+        void reset_session();
 
-    [[nodiscard]] ScreenStreamStats poll(std::string_view peer_id,
-        bool session_available, std::optional<uint64_t>& request,
-        TimePoint now = std::chrono::steady_clock::now());
-    void request_failed(uint64_t session_generation);
-    void consume(const SessionStats& stats,
-        uint64_t session_generation,
-        const Bindings& bindings,
-        const Peers& watched,
-        TimePoint now = std::chrono::steady_clock::now());
+        [[nodiscard]] ScreenStreamStats poll(std::string_view peer_id,
+                                             bool session_available,
+                                             std::optional<uint64_t>& request,
+                                             TimePoint now = std::chrono::steady_clock::now());
+        void request_failed(uint64_t session_generation);
+        void consume(const SessionStats& stats,
+                     uint64_t session_generation,
+                     const Bindings& bindings,
+                     const Peers& watched,
+                     TimePoint now = std::chrono::steady_clock::now());
 
-private:
-    struct Cache {
-        ScreenStreamStats stats;
-        std::vector<InboundRtpStream> streams;
-        std::optional<TimePoint> sampled_at;
+    private:
+        struct Cache {
+            ScreenStreamStats stats;
+            std::vector<InboundRtpStream> streams;
+            std::optional<TimePoint> sampled_at;
+        };
+
+        static void update_peer(const std::string& peer_id,
+                                const SessionStats& stats,
+                                const Bindings& bindings,
+                                TimePoint now,
+                                Cache& cache);
+
+        std::unordered_map<std::string, Cache> cache_by_peer_;
+        bool request_in_flight_ = false;
+        uint64_t session_generation_ = 0;
     };
 
-    static void update_peer(const std::string& peer_id,
-        const SessionStats& stats,
-        const Bindings& bindings,
-        TimePoint now,
-        Cache& cache);
-
-    std::unordered_map<std::string, Cache> cache_by_peer_;
-    bool request_in_flight_ = false;
-    uint64_t session_generation_ = 0;
-};
-
-}
+} // namespace driscord::media

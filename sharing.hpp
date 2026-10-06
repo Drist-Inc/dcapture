@@ -19,79 +19,79 @@
 
 namespace driscord::media {
 
-class WebRtcRuntime;
+    class WebRtcRuntime;
 
-inline constexpr int kDefaultScreenFps = 60;
+    inline constexpr int kDefaultScreenFps = 60;
 
-struct SharingRequest {
-    CaptureSelection selection;
-    int max_width = 0;
-    int max_height = 0;
-    int fps = 0;
-    bool share_audio = false;
-    std::string audio_target;
-};
-
-class ScreenSharing final {
-public:
-    struct Callbacks {
-        std::function<bool()> ready;
-        std::function<void()> on_publication_changed;
-        std::function<void(const DecodedVideoFrameView&)> on_local_frame;
-        std::function<void()> on_local_frame_removed;
-        std::function<void(uint64_t, StartResult)> on_start_finished;
-        std::function<void(std::vector<DesktopCaptureTarget>, std::vector<AudioCaptureTarget>)> on_targets_listed;
-        std::function<void(CaptureSelection, DesktopCaptureThumbnail)> on_thumbnail;
-        std::function<void(SharingState::State)> on_changed;
+    struct SharingRequest {
+        CaptureSelection selection;
+        int max_width = 0;
+        int max_height = 0;
+        int fps = 0;
+        bool share_audio = false;
+        std::string audio_target;
     };
-    using Outgoing = SharingState::Outgoing;
 
-    ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks);
-    ~ScreenSharing();
+    class ScreenSharing final {
+    public:
+        struct Callbacks {
+            std::function<bool()> ready;
+            std::function<void()> on_publication_changed;
+            std::function<void(const DecodedVideoFrameView&)> on_local_frame;
+            std::function<void()> on_local_frame_removed;
+            std::function<void(uint64_t, StartResult)> on_start_finished;
+            std::function<void(std::vector<DesktopCaptureTarget>, std::vector<AudioCaptureTarget>)> on_targets_listed;
+            std::function<void(CaptureSelection, DesktopCaptureThumbnail)> on_thumbnail;
+            std::function<void(SharingState::State)> on_changed;
+        };
+        using Outgoing = SharingState::Outgoing;
 
-    ScreenSharing(const ScreenSharing&) = delete;
-    ScreenSharing& operator=(const ScreenSharing&) = delete;
+        ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks);
+        ~ScreenSharing();
 
-    void shutdown();
+        ScreenSharing(const ScreenSharing&) = delete;
+        ScreenSharing& operator=(const ScreenSharing&) = delete;
 
-    uint64_t request_start(SharingRequest request);
-    void request_stop();
-    void set_local_preview_enabled(bool enabled);
-    void refresh_targets(int thumbnail_width = 0, int thumbnail_height = 0);
-    void request_thumbnail(CaptureSelection selection, int max_width, int max_height);
+        void shutdown();
 
-    [[nodiscard]] bool active() const;
-    [[nodiscard]] bool paused() const;
-    [[nodiscard]] WindowCaptureMethod window_capture_method() const;
-    void set_window_capture_method(WindowCaptureMethod method);
-    [[nodiscard]] int default_fps() const;
-    void set_default_fps(int fps);
+        uint64_t request_start(SharingRequest request);
+        void request_stop();
+        void set_local_preview_enabled(bool enabled);
+        void refresh_targets(int thumbnail_width = 0, int thumbnail_height = 0);
+        void request_thumbnail(CaptureSelection selection, int max_width, int max_height);
 
-    [[nodiscard]] Outgoing outgoing() const;
-    [[nodiscard]] const ScreenCapture& capture() const;
+        [[nodiscard]] bool active() const;
+        [[nodiscard]] bool paused() const;
+        [[nodiscard]] WindowCaptureMethod window_capture_method() const;
+        void set_window_capture_method(WindowCaptureMethod method);
+        [[nodiscard]] int default_fps() const;
+        void set_default_fps(int fps);
 
-private:
-    void answer_start(uint64_t request, const SharingRequest& sharing);
-    [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request);
-    void stop();
-    void stop_after_capture_ended();
-    void answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after);
-    void submit_system_audio(const float* samples, size_t frames, size_t channels);
+        [[nodiscard]] Outgoing outgoing() const;
+        [[nodiscard]] const ScreenCapture& capture() const;
 
-    WebRtcRuntime& runtime_;
-    const Callbacks callbacks_;
+    private:
+        void answer_start(uint64_t request, const SharingRequest& sharing);
+        [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request);
+        void stop();
+        void stop_after_capture_ended();
+        void answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after);
+        void submit_system_audio(const float* samples, size_t frames, size_t channels);
 
-    mutable std::mutex mutex_;
-    StartRequests requests_;
-    SharingState state_;
-    std::unique_ptr<SystemAudioCapture> system_audio_;
-    WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
-    int default_fps_ = kDefaultScreenFps;
-    bool preview_enabled_ = false;
-    SystemAudioFramer framer_;
-    std::atomic<uint64_t> refused_audio_frames_ { 0 };
-    utils::DelayedWorker worker_;
-    ScreenCapture capture_;
-};
+        WebRtcRuntime& runtime_;
+        const Callbacks callbacks_;
 
-}
+        mutable std::mutex mutex_;
+        StartRequests requests_;
+        SharingState state_;
+        std::unique_ptr<SystemAudioCapture> system_audio_;
+        WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
+        int default_fps_ = kDefaultScreenFps;
+        bool preview_enabled_ = false;
+        SystemAudioFramer framer_;
+        std::atomic<uint64_t> refused_audio_frames_{0};
+        utils::DelayedWorker worker_;
+        ScreenCapture capture_;
+    };
+
+} // namespace driscord::media

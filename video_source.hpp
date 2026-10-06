@@ -23,77 +23,74 @@
 
 namespace driscord::media::detail {
 
-class DesktopVideoSource
-    : public VideoSource,
-      private webrtc::DesktopCapturer::Callback {
-public:
-    enum class CaptureState {
-        Stopped,
-        Running,
-        Paused,
-        Failed,
-        FailedPaused,
-        StoppedFailed,
+    class DesktopVideoSource
+        : public VideoSource
+        , private webrtc::DesktopCapturer::Callback {
+    public:
+        enum class CaptureState
+        {
+            Stopped,
+            Running,
+            Paused,
+            Failed,
+            FailedPaused,
+            StoppedFailed,
+        };
+
+        using ErrorCallback = std::function<void(std::string)>;
+        using EndedCallback = std::function<void()>;
+        using PausedCallback = std::function<void(bool paused)>;
+
+        DesktopVideoSource(ErrorCallback on_error,
+                           EndedCallback on_capture_ended,
+                           PausedCallback on_capture_paused = {});
+        ~DesktopVideoSource() override;
+
+        bool submit_bgra(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
+
+        [[nodiscard]] static bool portal_available();
+        [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
+        [[nodiscard]] static DesktopCaptureThumbnail
+        grab_thumbnail(DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height);
+        bool start_capture(DesktopCaptureKind kind,
+                           int64_t source_id,
+                           int max_fps,
+                           int max_width,
+                           int max_height,
+                           WindowCaptureMethod window_method);
+        void stop_capture() noexcept;
+        [[nodiscard]] bool capture_failed() const noexcept;
+        [[nodiscard]] bool capture_paused() const noexcept;
+
+        bool is_screencast() const override;
+        std::optional<bool> needs_denoising() const override;
+
+    private:
+        static std::unique_ptr<webrtc::DesktopCapturer>
+        make_capturer(DesktopCaptureKind kind, WindowCaptureMethod window_method = WindowCaptureMethod::Gdi);
+        void run_capture(DesktopCaptureKind kind,
+                         webrtc::DesktopCapturer::SourceId source_id,
+                         int max_fps,
+                         WindowCaptureMethod window_method,
+                         const std::function<void(bool)>& ready);
+        bool capture_tick(webrtc::DesktopCapturer& capturer,
+                          bool hidden,
+                          int max_fps,
+                          std::chrono::steady_clock::time_point& deadline);
+        void report_error(std::string message) const;
+        void OnCaptureResult(webrtc::DesktopCapturer::Result result,
+                             std::unique_ptr<webrtc::DesktopFrame> frame) override;
+        void repeat_held_frame(int64_t timestamp_us);
+
+        const ErrorCallback on_error_;
+        const EndedCallback on_capture_ended_;
+        const PausedCallback on_capture_paused_;
+        std::mutex mutex_;
+        std::thread capture_thread_;
+        std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
+        std::pair<int, int> max_resolution_{0, 0};
+        webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
+        CaptureHold hold_{CaptureHold::Clock::now()};
     };
 
-    using ErrorCallback = std::function<void(std::string)>;
-    using EndedCallback = std::function<void()>;
-    using PausedCallback = std::function<void(bool paused)>;
-
-    DesktopVideoSource(ErrorCallback on_error,
-        EndedCallback on_capture_ended,
-        PausedCallback on_capture_paused = { });
-    ~DesktopVideoSource() override;
-
-    bool submit_bgra(std::span<const uint8_t> bgra,
-        int width,
-        int height,
-        int stride,
-        int64_t timestamp_us);
-
-    [[nodiscard]] static bool portal_available();
-    [[nodiscard]] static std::vector<DesktopCaptureSource> sources(
-        DesktopCaptureKind kind);
-    [[nodiscard]] static DesktopCaptureThumbnail grab_thumbnail(
-        DesktopCaptureKind kind,
-        int64_t source_id,
-        int max_width,
-        int max_height);
-    bool start_capture(DesktopCaptureKind kind,
-        int64_t source_id,
-        int max_fps,
-        int max_width,
-        int max_height,
-        WindowCaptureMethod window_method);
-    void stop_capture() noexcept;
-    [[nodiscard]] bool capture_failed() const noexcept;
-    [[nodiscard]] bool capture_paused() const noexcept;
-
-    bool is_screencast() const override;
-    std::optional<bool> needs_denoising() const override;
-
-private:
-    static std::unique_ptr<webrtc::DesktopCapturer> make_capturer(
-        DesktopCaptureKind kind,
-        WindowCaptureMethod window_method = WindowCaptureMethod::Gdi);
-    void run_capture(DesktopCaptureKind kind, webrtc::DesktopCapturer::SourceId source_id,
-        int max_fps, WindowCaptureMethod window_method, const std::function<void(bool)>& ready);
-    bool capture_tick(webrtc::DesktopCapturer& capturer, bool hidden, int max_fps,
-        std::chrono::steady_clock::time_point& deadline);
-    void report_error(std::string message) const;
-    void OnCaptureResult(webrtc::DesktopCapturer::Result result,
-        std::unique_ptr<webrtc::DesktopFrame> frame) override;
-    void repeat_held_frame(int64_t timestamp_us);
-
-    const ErrorCallback on_error_;
-    const EndedCallback on_capture_ended_;
-    const PausedCallback on_capture_paused_;
-    std::mutex mutex_;
-    std::thread capture_thread_;
-    std::atomic<CaptureState> capture_state_ { CaptureState::Stopped };
-    std::pair<int, int> max_resolution_ { 0, 0 };
-    webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
-    CaptureHold hold_ { CaptureHold::Clock::now() };
-};
-
-}
+} // namespace driscord::media::detail

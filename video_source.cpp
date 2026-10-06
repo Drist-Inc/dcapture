@@ -1,4 +1,5 @@
 #include "media/video/screen/video_source.hpp"
+#include "media/media_config.hpp"
 
 #include "utils/log.hpp"
 
@@ -194,7 +195,7 @@ namespace driscord::media::detail {
         capturer->Start(&callback);
         capturer->CaptureFrame();
         std::unique_lock lock(callback.mutex);
-        if (!callback.ready.wait_for(lock, std::chrono::seconds(2), [&callback] { return callback.done; }) ||
+        if (!callback.ready.wait_for(lock, kThumbnailTimeout, [&callback] { return callback.done; }) ||
             callback.result != webrtc::DesktopCapturer::Result::SUCCESS || !callback.frame || !callback.frame->data()) {
             return {};
         }
@@ -238,7 +239,7 @@ namespace driscord::media::detail {
                                            int max_width,
                                            int max_height,
                                            WindowCaptureMethod window_method) {
-        if (max_fps <= 0 || max_fps > 60 || max_width < 0 || max_height < 0 ||
+        if (max_fps <= 0 || max_fps > kMaxScreenFps || max_width < 0 || max_height < 0 ||
             ((max_width == 0) != (max_height == 0))) {
             return false;
         }

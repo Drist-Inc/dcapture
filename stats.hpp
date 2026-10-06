@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/media_config.hpp"
 #include "media/stats.hpp"
 
 #include <chrono>
@@ -19,7 +20,7 @@ namespace driscord::media {
     public:
         using TimePoint = std::chrono::steady_clock::time_point;
 
-        static constexpr std::chrono::seconds kStaleAfter{5};
+        static constexpr auto kStaleAfter = kScreenStatsStale;
 
         using Bindings = std::unordered_map<std::string, std::string>;
         using Peers = std::unordered_set<std::string>;

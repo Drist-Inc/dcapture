@@ -1,7 +1,7 @@
 #pragma once
 
+#include "media/video/screen/capture.hpp"
 #include "media/video/screen/capture_hold.hpp"
-#include "media/video/screen/session.hpp"
 
 #include "api/media_stream_interface.h"
 #include "api/video/i420_buffer.h"

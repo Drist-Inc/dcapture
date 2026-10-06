@@ -1,9 +1,9 @@
 #pragma once
+#include "media/media_config.hpp"
 #include "media/types.hpp"
 
 #include "media/audio/system/capture.hpp"
 #include "media/video/screen/capture.hpp"
-#include "media/video/screen/session.hpp"
 #include "media/video/screen/sharing_state.hpp"
 #include "media/video/start_requests.hpp"
 #include "utils/delayed_worker.hpp"
@@ -21,8 +21,6 @@ namespace driscord::media {
 
     class WebRtcRuntime;
 
-    inline constexpr int kDefaultScreenFps = 60;
-
     struct SharingRequest {
         CaptureSelection selection;
         int max_width = 0;
@@ -36,6 +34,7 @@ namespace driscord::media {
     public:
         struct Callbacks {
             std::function<bool()> ready;
+            std::function<void(std::span<const int16_t>)> on_system_audio;
             std::function<void()> on_publication_changed;
             std::function<void(const DecodedVideoFrameView&)> on_local_frame;
             std::function<void()> on_local_frame_removed;
@@ -78,7 +77,6 @@ namespace driscord::media {
         void answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after);
         void submit_system_audio(const float* samples, size_t frames, size_t channels);
 
-        WebRtcRuntime& runtime_;
         const Callbacks callbacks_;
 
         mutable std::mutex mutex_;
@@ -89,7 +87,6 @@ namespace driscord::media {
         int default_fps_ = kDefaultScreenFps;
         bool preview_enabled_ = false;
         SystemAudioFramer framer_;
-        std::atomic<uint64_t> refused_audio_frames_{0};
         utils::DelayedWorker worker_;
         ScreenCapture capture_;
     };

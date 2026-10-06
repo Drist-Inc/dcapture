@@ -1,6 +1,8 @@
 #pragma once
 
-#include "media/video/screen/session.hpp"
+#include "media/types.hpp"
+#include <optional>
+#include <string_view>
 
 #include <cstdint>
 #include <functional>
@@ -10,6 +12,46 @@
 #include <vector>
 
 namespace driscord::media {
+
+    enum class DesktopCaptureKind
+    {
+        Screen,
+        Window,
+        Portal,
+    };
+
+    enum class WindowCaptureMethod
+    {
+        Wgc,
+        Gdi,
+    };
+
+    inline constexpr WindowCaptureMethod kDefaultWindowCaptureMethod = WindowCaptureMethod::Wgc;
+
+    std::string_view window_capture_method_name(WindowCaptureMethod method);
+
+    std::optional<WindowCaptureMethod> parse_window_capture_method(std::string_view name);
+
+    struct DesktopCaptureSource {
+        int64_t id = 0;
+        std::string title;
+    };
+
+    struct CaptureSelection {
+        DesktopCaptureKind kind = DesktopCaptureKind::Screen;
+        int64_t id = 0;
+    };
+
+    struct DesktopCaptureTarget {
+        CaptureSelection selection;
+        std::string title;
+    };
+
+    struct DesktopCaptureThumbnail {
+        std::vector<uint8_t> rgba;
+        int width = 0;
+        int height = 0;
+    };
 
     class WebRtcRuntime;
 
@@ -52,7 +94,7 @@ namespace driscord::media {
         thumbnail(DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height);
 
     private:
-        friend class ScreenSession;
+        friend class LiveKitClient;
 
         [[nodiscard]] detail::DesktopVideoSource* shared_source() const noexcept;
 

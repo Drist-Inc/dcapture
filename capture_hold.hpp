@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/media_config.hpp"
 #include <chrono>
 
 namespace driscord::media {
@@ -8,8 +9,8 @@ namespace driscord::media {
     public:
         using Clock = std::chrono::steady_clock;
 
-        static constexpr std::chrono::milliseconds kStallAfter{1000};
-        static constexpr std::chrono::milliseconds kRetryEvery{500};
+        static constexpr auto kStallAfter = kCaptureStallAfter;
+        static constexpr auto kRetryEvery = kCaptureRetryEvery;
 
         explicit CaptureHold(Clock::time_point start);
 

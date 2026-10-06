@@ -9,8 +9,7 @@
 namespace driscord::media {
 
     ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks)
-        : runtime_(runtime)
-        , callbacks_(std::move(callbacks))
+        : callbacks_(std::move(callbacks))
         , capture_(runtime,
                    ScreenCaptureCallbacks{
                        .on_ended = [this] { worker_.schedule([this] { stop_after_capture_ended(); }); },
@@ -267,9 +266,6 @@ namespace driscord::media {
             system_audio->stop();
         }
         framer_.reset();
-        if (const auto refused = refused_audio_frames_.exchange(0); refused > 0) {
-            LOG_WARNING() << "Screen share: " << refused << " system audio frames of 10 ms were refused and dropped";
-        }
         if (!was_sharing) {
             return;
         }
@@ -332,10 +328,8 @@ namespace driscord::media {
 
     void ScreenSharing::submit_system_audio(const float* samples, size_t frames, size_t channels) {
         framer_.push(samples, frames, channels, [this](std::span<const int16_t> frame) {
-            if (!runtime_.submit_recorded_audio_10ms(frame) && refused_audio_frames_.fetch_add(1) == 0) {
-                LOG_WARNING() << "Screen share: the screen runtime refused a system audio "
-                                 "frame; refused frames are dropped and counted until "
-                                 "the share stops";
+            if (callbacks_.on_system_audio) {
+                callbacks_.on_system_audio(frame);
             }
         });
     }

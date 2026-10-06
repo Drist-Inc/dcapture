@@ -58,6 +58,25 @@ namespace driscord::media {
 
         void report_error(std::string message) const { connection->report_error(std::move(message)); }
 
+        int start_bitrate_bps() const {
+            return std::min(stream_defaults::kScreenStartBitrateBps, config.max_video_bitrate_bps);
+        }
+
+        void reset_bandwidth_estimate() const {
+            const auto pc = connection->current_pc();
+            if (!pc) {
+                return;
+            }
+            webrtc::BitrateSettings bitrate;
+            bitrate.start_bitrate_bps = start_bitrate_bps();
+            if (const auto error = pc->SetBitrate(bitrate); !error.ok()) {
+                LOG_WARNING() << detail::rtc_error_message("screen bandwidth estimate reset failed", error);
+                return;
+            }
+            LOG_INFO() << "Screen share started: send bandwidth estimate reset to " << *bitrate.start_bitrate_bps / 1000
+                       << " kbps";
+        }
+
         bool start() {
             if (config.remote_stream_slots > stream_defaults::kMaxScreenReceiveSlots) {
                 report_error("screen receive slot count exceeds the safety limit");
@@ -79,11 +98,10 @@ namespace driscord::media {
                 report_error("screen system audio requires an injected-audio runtime");
                 return false;
             }
-            auto new_pc =
-                connection->open(*runtime->factory,
-                                 runtime->signaling_thread.get(),
-                                 config.ice_servers,
-                                 std::min(stream_defaults::kScreenStartBitrateBps, config.max_video_bitrate_bps));
+            auto new_pc = connection->open(*runtime->factory,
+                                           runtime->signaling_thread.get(),
+                                           config.ice_servers,
+                                           start_bitrate_bps());
             if (!new_pc) {
                 return connection->is_started();
             }
@@ -227,14 +245,19 @@ namespace driscord::media {
 
         void set_sharing_enabled(bool enabled) {
             webrtc::scoped_refptr<webrtc::VideoTrackInterface> track;
+            bool share_started = false;
             {
                 std::scoped_lock lock(mutex);
-                desired_sharing_enabled = enabled;
+                share_started = !std::exchange(desired_sharing_enabled, enabled) && enabled;
                 track = video_track;
             }
-            if (track) {
-                track->set_enabled(enabled);
+            if (!track) {
+                return;
             }
+            if (share_started) {
+                reset_bandwidth_estimate();
+            }
+            track->set_enabled(enabled);
         }
 
         void set_system_audio_enabled(bool enabled) {

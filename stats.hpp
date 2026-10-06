@@ -18,20 +18,14 @@ public:
 
     static constexpr std::chrono::seconds kStaleAfter { 5 };
 
-    struct Poll {
-        ScreenStreamStats stats;
-        bool start_request = false;
-        uint64_t session_generation = 0;
-    };
-
     using Bindings = std::unordered_map<std::string, std::string>;
     using Peers = std::unordered_set<std::string>;
 
     void forget(const std::string& peer_id);
     void reset_session();
 
-    [[nodiscard]] Poll poll(std::string_view peer_id,
-        bool session_available,
+    [[nodiscard]] ScreenStreamStats poll(std::string_view peer_id,
+        bool session_available, std::optional<uint64_t>& request,
         TimePoint now = std::chrono::steady_clock::now());
     void request_failed(uint64_t session_generation);
     void consume(const SessionStats& stats,

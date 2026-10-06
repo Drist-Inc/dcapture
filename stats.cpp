@@ -121,20 +121,16 @@ void ScreenStatsTracker::reset_session()
     ++session_generation_;
 }
 
-ScreenStatsTracker::Poll ScreenStatsTracker::poll(
-    std::string_view peer_id, bool session_available, TimePoint now)
+ScreenStreamStats ScreenStatsTracker::poll(
+    std::string_view peer_id, bool session_available, std::optional<uint64_t>& request, TimePoint now)
 {
     const auto cached = cache_by_peer_.find(std::string(peer_id));
     const bool fresh = cached != cache_by_peer_.end() && !stale(cached->second.sampled_at, now);
-    Poll result {
-        .stats = fresh ? cached->second.stats : ScreenStreamStats { },
-        .start_request = session_available && !request_in_flight_,
-        .session_generation = session_generation_,
-    };
-    if (result.start_request) {
+    request = session_available && !request_in_flight_ ? std::optional(session_generation_) : std::nullopt;
+    if (request) {
         request_in_flight_ = true;
     }
-    return result;
+    return fresh ? cached->second.stats : ScreenStreamStats { };
 }
 
 void ScreenStatsTracker::request_failed(uint64_t session_generation)

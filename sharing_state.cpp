@@ -1,77 +1,65 @@
 #include "media/video/screen/sharing_state.hpp"
 
+#include "utils/log.hpp"
+
+#include <utility>
+
 namespace driscord::media {
 
 void SharingState::start(bool audio, bool capture_paused)
 {
-    state_ = capture_paused ? State::Paused : State::Live;
-    audio_ = audio;
+    phase_ = audio ? (capture_paused ? Phase::PausedScreenWithAudio : Phase::ScreenWithAudio)
+                   : (capture_paused ? Phase::PausedScreen : Phase::Screen);
 }
 
 bool SharingState::stop()
 {
-    const bool was_on = active();
-    state_ = State::Off;
-    audio_ = false;
-    return was_on;
+    return std::exchange(phase_, Phase::Off) != Phase::Off;
 }
 
 bool SharingState::follow_capture(bool paused)
 {
-    const auto next = paused ? State::Paused : State::Live;
-    switch (state_) {
-    case State::Off:
+    if (!active() || paused == this->paused()) {
         return false;
-    case State::Live:
-    case State::Paused:
-        return std::exchange(state_, next) != next;
     }
-    LOG_ERROR() << "Screen share: unknown state " << static_cast<int>(state_);
-    return false;
+    start(outgoing() == Outgoing::ScreenWithAudio, paused);
+    return true;
 }
 
-bool SharingState::active() const
-{
-    switch (state_) {
-    case State::Off:
-        return false;
-    case State::Live:
-    case State::Paused:
-        return true;
-    }
-    LOG_ERROR() << "Screen share: unknown state " << static_cast<int>(state_);
-    return false;
-}
+bool SharingState::active() const { return phase_ != Phase::Off; }
 
-bool SharingState::paused() const
-{
-    switch (state_) {
-    case State::Off:
-    case State::Live:
-        return false;
-    case State::Paused:
-        return true;
-    }
-    LOG_ERROR() << "Screen share: unknown state " << static_cast<int>(state_);
-    return false;
-}
+bool SharingState::paused() const { return state() == State::Paused; }
 
 SharingState::Outgoing SharingState::outgoing() const
 {
-    switch (state_) {
-    case State::Off:
+    switch (phase_) {
+    case Phase::Off:
         return Outgoing::Off;
-    case State::Live:
-    case State::Paused:
-        return audio_ ? Outgoing::ScreenWithAudio : Outgoing::Screen;
+    case Phase::Screen:
+    case Phase::PausedScreen:
+        return Outgoing::Screen;
+    case Phase::ScreenWithAudio:
+    case Phase::PausedScreenWithAudio:
+        return Outgoing::ScreenWithAudio;
     }
-    LOG_ERROR() << "Screen share: unknown state " << static_cast<int>(state_);
+    LOG_ERROR() << "Screen share: unknown phase " << static_cast<int>(phase_);
     return Outgoing::Off;
 }
 
 SharingState::State SharingState::state() const
 {
-    return state_;
+    switch (phase_) {
+    case Phase::Off:
+        return State::Off;
+    case Phase::Screen:
+    case Phase::ScreenWithAudio:
+        return State::Live;
+    case Phase::PausedScreen:
+    case Phase::PausedScreenWithAudio:
+        return State::Paused;
+    }
+    LOG_ERROR() << "Screen share: unknown phase " << static_cast<int>(phase_);
+    return State::Off;
 }
 
 }

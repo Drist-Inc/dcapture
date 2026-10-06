@@ -3,30 +3,10 @@
 #include "utils/log.hpp"
 
 #include "api/video/i420_buffer.h"
-#include "api/video/video_frame.h"
-#include "libyuv/convert_argb.h"
 #include "libyuv/convert_from_argb.h"
 #include "libyuv/scale_argb.h"
-#include "modules/desktop_capture/desktop_capture_options.h"
 #include "modules/desktop_capture/desktop_frame.h"
 #include "rtc_base/time_utils.h"
-
-#if defined(WEBRTC_USE_PIPEWIRE)
-#include "modules/desktop_capture/linux/wayland/base_capturer_pipewire.h"
-
-#include <glib.h>
-#elif defined(WEBRTC_WIN)
-#include <objbase.h>
-#endif
-
-#if defined(WEBRTC_USE_X11)
-#include "modules/desktop_capture/linux/x11/shared_x_display.h"
-#include "modules/desktop_capture/linux/x11/x_error_trap.h"
-#include <X11/Xlib.h>
-#elif defined(WEBRTC_WIN)
-#include <dwmapi.h>
-#include <windows.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -39,31 +19,6 @@
 namespace {
 using namespace driscord::media;
 using namespace driscord::media::detail;
-
-#if defined(WEBRTC_USE_X11)
-bool window_hidden(int64_t window_id, const webrtc::scoped_refptr<webrtc::SharedXDisplay>& display)
-{
-    if (!display)
-        return false;
-    XWindowAttributes attributes { };
-    webrtc::XErrorTrap error_trap(display->display());
-    const Status found = XGetWindowAttributes(display->display(), static_cast<::Window>(window_id), &attributes);
-    return error_trap.GetLastErrorAndDisable() == 0 && found != 0 && attributes.map_state != IsViewable;
-}
-#elif defined(WEBRTC_WIN)
-bool window_hidden(int64_t window_id)
-{
-    const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(window_id));
-    if (!IsWindow(window))
-        return false;
-    if (IsIconic(window) || !IsWindowVisible(window))
-        return true;
-    DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
-#else
-bool window_hidden(int64_t) { return false; }
-#endif
 
 struct FrameSize {
     int width = 0;
@@ -94,62 +49,6 @@ std::optional<webrtc::DesktopCapturer::SourceId> to_native_source_id(
     return native_id;
 }
 
-#if defined(WEBRTC_USE_PIPEWIRE)
-class CaptureThreadContext final {
-public:
-    CaptureThreadContext()
-        : context_(g_main_context_new())
-    {
-        g_main_context_push_thread_default(context_);
-    }
-
-    ~CaptureThreadContext()
-    {
-        dispatch_pending();
-        g_main_context_pop_thread_default(context_);
-        g_main_context_unref(context_);
-    }
-
-    CaptureThreadContext(const CaptureThreadContext&) = delete;
-    CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
-
-    void dispatch_pending() noexcept
-    {
-        while (g_main_context_iteration(context_, FALSE)) {
-        }
-    }
-
-private:
-    GMainContext* context_;
-};
-#elif defined(WEBRTC_WIN)
-class CaptureThreadContext final {
-public:
-    CaptureThreadContext()
-        : initialized_(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
-    {
-    }
-
-    ~CaptureThreadContext()
-    {
-        if (initialized_) {
-            CoUninitialize();
-        }
-    }
-
-    CaptureThreadContext(const CaptureThreadContext&) = delete;
-    CaptureThreadContext& operator=(const CaptureThreadContext&) = delete;
-
-    void dispatch_pending() noexcept { }
-
-private:
-    bool initialized_;
-};
-#else
-struct CaptureThreadContext {
-    void dispatch_pending() noexcept { }
-};
-#endif
 }
 
 namespace driscord::media::detail {
@@ -157,7 +56,7 @@ namespace driscord::media::detail {
 DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
     EndedCallback on_capture_ended,
     PausedCallback on_capture_paused)
-    : webrtc::AdaptedVideoTrackSource(2)
+    : VideoSource()
     , on_error_(std::move(on_error))
     , on_capture_ended_(std::move(on_capture_ended))
     , on_capture_paused_(std::move(on_capture_paused))
@@ -167,16 +66,6 @@ DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
 DesktopVideoSource::~DesktopVideoSource()
 {
     stop_capture();
-}
-
-webrtc::MediaSourceInterface::SourceState DesktopVideoSource::state() const
-{
-    return webrtc::MediaSourceInterface::kLive;
-}
-
-bool DesktopVideoSource::remote() const
-{
-    return false;
 }
 
 bool DesktopVideoSource::is_screencast() const
@@ -220,10 +109,16 @@ bool DesktopVideoSource::submit_bgra(std::span<const uint8_t> bgra,
         limits = max_resolution_;
     }
     const auto [max_width, max_height] = limits;
+    const auto fitted = max_width > 0 && max_height > 0
+        ? fit_within(width, height, max_width, max_height)
+        : FrameSize { width, height };
+    const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
+    if (!adaptation) {
+        return false;
+    }
     std::vector<uint8_t> constrained;
     if (max_width > 0 && max_height > 0
         && (width > max_width || height > max_height)) {
-        const auto fitted = fit_within(width, height, max_width, max_height);
         constrained.resize(static_cast<size_t>(fitted.width)
             * static_cast<size_t>(fitted.height) * 4);
         if (libyuv::ARGBScale(bgra.data(), stride, width, height,
@@ -238,68 +133,22 @@ bool DesktopVideoSource::submit_bgra(std::span<const uint8_t> bgra,
         stride = width * 4;
     }
 
-    const auto adaptation = adapt(width, height, timestamp_us);
-    if (!adaptation) {
-        return false;
-    }
-
-    auto input = buffer_pool_.CreateI420Buffer(width, height);
+    auto input = convert_frame(CameraFrameView {
+        .format = CameraPixelFormat::Bgra,
+        .width = width,
+        .height = height,
+        .planes = { bgra.data() },
+        .strides = { stride },
+        .plane_sizes = { bgra.size() },
+    });
     if (!input) {
-        return false;
-    }
-    if (libyuv::ARGBToI420(bgra.data(), stride, input->MutableDataY(),
-            input->StrideY(), input->MutableDataU(), input->StrideU(),
-            input->MutableDataV(), input->StrideV(), width, height)
-        != 0) {
         return false;
     }
     {
         std::scoped_lock lock(mutex_);
         held_frame_ = input;
     }
-    emit(input, *adaptation, timestamp_us);
-    return true;
-}
-
-std::optional<DesktopVideoSource::Adaptation> DesktopVideoSource::adapt(
-    int width, int height, int64_t timestamp_us)
-{
-    Adaptation adaptation;
-    if (!AdaptFrame(width, height, timestamp_us, &adaptation.width,
-            &adaptation.height, &adaptation.crop_width,
-            &adaptation.crop_height, &adaptation.crop_x, &adaptation.crop_y)) {
-        return std::nullopt;
-    }
-    return adaptation;
-}
-
-void DesktopVideoSource::emit(
-    const webrtc::scoped_refptr<webrtc::I420Buffer>& input,
-    const Adaptation& adaptation,
-    int64_t timestamp_us)
-{
-    webrtc::scoped_refptr<webrtc::I420BufferInterface> output = input;
-    if (adaptation.crop_x != 0 || adaptation.crop_y != 0
-        || adaptation.crop_width != input->width()
-        || adaptation.crop_height != input->height()
-        || adaptation.width != input->width()
-        || adaptation.height != input->height()) {
-        auto adapted = buffer_pool_.CreateI420Buffer(
-            adaptation.width, adaptation.height);
-        if (!adapted) {
-            return;
-        }
-        adapted->CropAndScaleFrom(*input, adaptation.crop_x,
-            adaptation.crop_y, adaptation.crop_width, adaptation.crop_height);
-        output = std::move(adapted);
-    }
-
-    OnFrame(webrtc::VideoFrame::Builder()
-            .set_video_frame_buffer(output)
-            .set_timestamp_us(timestamp_us)
-            .set_rotation(webrtc::kVideoRotation_0)
-            .set_content_type(webrtc::VideoContentType::SCREENSHARE)
-            .build());
+    return publish_frame(input, *adaptation, timestamp_us);
 }
 
 void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us)
@@ -312,44 +161,9 @@ void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us)
     if (!held) {
         return;
     }
-    if (const auto adaptation = adapt(held->width(), held->height(), timestamp_us)) {
-        emit(held, *adaptation, timestamp_us);
+    if (const auto adaptation = adapt_frame(held->width(), held->height(), timestamp_us)) {
+        publish_frame(held, *adaptation, timestamp_us);
     }
-}
-
-bool DesktopVideoSource::portal_available()
-{
-#if defined(WEBRTC_USE_PIPEWIRE)
-    return webrtc::BaseCapturerPipeWire::IsSupported();
-#else
-    return false;
-#endif
-}
-
-std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(
-    DesktopCaptureKind kind,
-    [[maybe_unused]] WindowCaptureMethod window_method)
-{
-    auto options = webrtc::DesktopCaptureOptions::CreateDefault();
-    switch (kind) {
-    case DesktopCaptureKind::Screen:
-        return webrtc::DesktopCapturer::CreateScreenCapturer(options);
-    case DesktopCaptureKind::Window:
-#if defined(RTC_ENABLE_WIN_WGC)
-        options.set_allow_wgc_window_capturer(
-            window_method == WindowCaptureMethod::Wgc);
-#endif
-        return webrtc::DesktopCapturer::CreateWindowCapturer(options);
-    case DesktopCaptureKind::Portal:
-#if defined(WEBRTC_USE_PIPEWIRE)
-        options.set_allow_pipewire(true);
-        return webrtc::DesktopCapturer::CreateGenericCapturer(options);
-#else
-        return nullptr;
-#endif
-    }
-    LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
-    return nullptr;
 }
 
 std::vector<DesktopCaptureSource> DesktopVideoSource::sources(
@@ -484,106 +298,7 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
                     }
                 };
                 try {
-                    CaptureThreadContext thread_context;
-#if defined(_WIN32)
-                    struct WindowCaptureCallback final : webrtc::DesktopCapturer::Callback {
-                        enum class Fallback { Unavailable,
-                            Available,
-                            Requested };
-                        DesktopVideoSource& source;
-                        Fallback fallback = Fallback::Unavailable;
-
-                        explicit WindowCaptureCallback(DesktopVideoSource& value)
-                            : source(value)
-                        {
-                        }
-
-                        void OnCaptureResult(webrtc::DesktopCapturer::Result result,
-                            std::unique_ptr<webrtc::DesktopFrame> frame) override
-                        {
-                            if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT
-                                && fallback == Fallback::Available) {
-                                fallback = Fallback::Requested;
-                                return;
-                            }
-                            source.OnCaptureResult(result, std::move(frame));
-                        }
-                    } callback(*this);
-#if defined(RTC_ENABLE_WIN_WGC)
-                    if (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc) {
-                        callback.fallback = WindowCaptureCallback::Fallback::Available;
-                    }
-#endif
-#endif
-                    auto capturer = make_capturer(kind, window_method);
-                    if (!capturer) {
-                        signal_ready(false);
-                        report_error("Google WebRTC desktop capturer is unavailable");
-                        return;
-                    }
-                    if (!capturer->SelectSource(native_id)) {
-                        signal_ready(false);
-                        report_error("Google WebRTC desktop source selection failed");
-                        return;
-                    }
-                    capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-#if defined(_WIN32)
-                    capturer->Start(&callback);
-#else
-                    capturer->Start(this);
-#endif
-                    signal_ready(true);
-#if defined(WEBRTC_USE_X11)
-                    webrtc::scoped_refptr<webrtc::SharedXDisplay> display;
-                    if (kind == DesktopCaptureKind::Window)
-                        display = webrtc::SharedXDisplay::CreateDefault();
-#endif
-                    const auto interval
-                        = std::chrono::microseconds(1'000'000 / max_fps);
-                    auto deadline = std::chrono::steady_clock::now();
-                    while (capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused) {
-                        thread_context.dispatch_pending();
-#if defined(_WIN32)
-                        if (callback.fallback == WindowCaptureCallback::Fallback::Requested) {
-                            callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
-                            LOG_WARNING() << "Windows Graphics Capture failed; "
-                                             "capturing the window with GDI";
-                            capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
-                            if (!capturer || !capturer->SelectSource(native_id)) {
-                                OnCaptureResult(
-                                    webrtc::DesktopCapturer::Result::ERROR_PERMANENT,
-                                    nullptr);
-                                break;
-                            }
-                            capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-                            capturer->Start(&callback);
-                        }
-#endif
-                        const auto now = CaptureHold::Clock::now();
-                        if (kind == DesktopCaptureKind::Window && window_hidden(native_id
-#if defined(WEBRTC_USE_X11)
-                                ,
-                                display
-#endif
-                                )) {
-                            hold_.on_hidden();
-                        } else if (hold_.should_probe(now)) {
-                            capturer->CaptureFrame();
-                        }
-                        if (hold_.should_repeat(now)) {
-                            repeat_held_frame(webrtc::TimeMicros());
-                        }
-                        const bool paused = hold_.paused();
-                        auto previous = paused ? CaptureState::Running : CaptureState::Paused;
-                        if (capture_state_.compare_exchange_strong(previous,
-                                paused ? CaptureState::Paused : CaptureState::Running)
-                            && on_capture_paused_) {
-                            on_capture_paused_(paused);
-                        }
-                        deadline = std::max(deadline + interval,
-                            std::chrono::steady_clock::now());
-                        std::this_thread::sleep_until(deadline);
-                    }
+                    run_capture(kind, native_id, max_fps, window_method, signal_ready);
                 } catch (const std::exception& exception) {
                     signal_ready(false);
                     report_error(
@@ -600,6 +315,34 @@ bool DesktopVideoSource::start_capture(DesktopCaptureKind kind,
         return false;
     }
     return true;
+}
+
+bool DesktopVideoSource::capture_tick(webrtc::DesktopCapturer& capturer, bool hidden,
+    int max_fps, std::chrono::steady_clock::time_point& deadline)
+{
+    if (capture_state_ != CaptureState::Running && capture_state_ != CaptureState::Paused) {
+        return false;
+    }
+    const auto now = CaptureHold::Clock::now();
+    if (hidden) {
+        hold_.on_hidden();
+    } else if (hold_.should_probe(now)) {
+        capturer.CaptureFrame();
+    }
+    if (hold_.should_repeat(now)) {
+        repeat_held_frame(webrtc::TimeMicros());
+    }
+    const bool paused = hold_.paused();
+    auto previous = paused ? CaptureState::Running : CaptureState::Paused;
+    if (capture_state_.compare_exchange_strong(previous,
+            paused ? CaptureState::Paused : CaptureState::Running)
+        && on_capture_paused_) {
+        on_capture_paused_(paused);
+    }
+    deadline = std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps),
+        std::chrono::steady_clock::now());
+    std::this_thread::sleep_until(deadline);
+    return capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused;
 }
 
 void DesktopVideoSource::stop_capture() noexcept

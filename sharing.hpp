@@ -15,7 +15,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace driscord::media {
@@ -33,41 +32,21 @@ struct SharingRequest {
     std::string audio_target;
 };
 
-struct SharingStartFinished {
-    uint64_t request = 0;
-    StartResult result = StartResult::Failed;
-};
-
-struct CaptureTargetsListed {
-    std::vector<DesktopCaptureTarget> video;
-    std::vector<AudioCaptureTarget> audio;
-};
-
-struct CaptureThumbnailGrabbed {
-    CaptureSelection selection;
-    DesktopCaptureThumbnail thumbnail;
-};
-
-struct SharingChanged {
-    SharingState::State state = SharingState::State::Off;
-};
-
 class ScreenSharing final {
 public:
-    using EventCallback = std::function<void(const SharingEvent&)>;
-
     struct Callbacks {
+        std::function<bool()> ready;
+        std::function<void()> on_publication_changed;
         std::function<void(const DecodedVideoFrameView&)> on_local_frame;
         std::function<void()> on_local_frame_removed;
-        EventCallback on_event;
-    };
-    struct Hooks {
-        std::function<bool()> ready;
-        std::function<void()> on_changed;
+        std::function<void(uint64_t, StartResult)> on_start_finished;
+        std::function<void(std::vector<DesktopCaptureTarget>, std::vector<AudioCaptureTarget>)> on_targets_listed;
+        std::function<void(CaptureSelection, DesktopCaptureThumbnail)> on_thumbnail;
+        std::function<void(SharingState::State)> on_changed;
     };
     using Outgoing = SharingState::Outgoing;
 
-    ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks, Hooks hooks);
+    ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks);
     ~ScreenSharing();
 
     ScreenSharing(const ScreenSharing&) = delete;
@@ -93,16 +72,14 @@ public:
 
 private:
     void answer_start(uint64_t request, const SharingRequest& sharing);
-    [[nodiscard]] StartResult start(const SharingRequest& request);
+    [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request);
     void stop();
     void stop_after_capture_ended();
     void answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after);
-    void emit_locked(SharingEvent event);
     void submit_system_audio(const float* samples, size_t frames, size_t channels);
 
     WebRtcRuntime& runtime_;
     const Callbacks callbacks_;
-    const Hooks hooks_;
 
     mutable std::mutex mutex_;
     StartRequests requests_;

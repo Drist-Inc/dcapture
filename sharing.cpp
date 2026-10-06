@@ -8,10 +8,9 @@
 
 namespace driscord::media {
 
-ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks, Hooks hooks)
+ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks)
     : runtime_(runtime)
     , callbacks_(std::move(callbacks))
-    , hooks_(std::move(hooks))
     , capture_(runtime,
           ScreenCaptureCallbacks {
               .on_ended =
@@ -20,10 +19,19 @@ ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks, Hooks 
                   },
               .on_paused =
                   [this](bool paused) {
-                      std::scoped_lock lock(mutex_);
-                      if (state_.follow_capture(paused)) {
-                          emit_locked(SharingChanged { state_.state() });
-                      }
+                      worker_.schedule([this, paused] {
+                          if (paused != capture_.paused()) {
+                              return;
+                          }
+                          std::scoped_lock lock(mutex_);
+                          if (state_.follow_capture(paused)) {
+                              worker_.schedule([this, state = state_.state()] {
+                                  if (callbacks_.on_changed) {
+                                      callbacks_.on_changed(state);
+                                  }
+                              });
+                          }
+                      });
                   },
               .on_error = [](std::string message) { LOG_ERROR() << "Screen capture: " << message; },
               .on_preview =
@@ -100,10 +108,10 @@ void ScreenSharing::set_local_preview_enabled(bool enabled)
 void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height)
 {
     worker_.schedule([this, thumbnail_width, thumbnail_height] {
-        CaptureTargetsListed listed;
-        const auto list = [&listed](DesktopCaptureKind kind) {
+        std::vector<DesktopCaptureTarget> video;
+        const auto list = [&video](DesktopCaptureKind kind) {
             for (auto& source : ScreenCapture::sources(kind)) {
-                listed.video.push_back({
+                video.push_back({
                     .selection = { .kind = kind, .id = source.id },
                     .title = std::move(source.title),
                 });
@@ -115,17 +123,21 @@ void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height)
             list(DesktopCaptureKind::Screen);
             list(DesktopCaptureKind::Window);
         }
-        listed.audio = SystemAudioCapture::list_sinks();
+        auto audio = SystemAudioCapture::list_sinks();
         std::vector<CaptureSelection> pictured;
         if (thumbnail_width > 0 && thumbnail_height > 0) {
-            for (const auto& target : listed.video) {
+            for (const auto& target : video) {
                 if (target.selection.kind != DesktopCaptureKind::Portal) {
                     pictured.push_back(target.selection);
                 }
             }
         }
         std::scoped_lock lock(mutex_);
-        emit_locked(std::move(listed));
+        worker_.schedule([this, video = std::move(video), audio = std::move(audio)]() mutable {
+            if (callbacks_.on_targets_listed) {
+                callbacks_.on_targets_listed(std::move(video), std::move(audio));
+            }
+        });
         for (const auto& selection : pictured) {
             worker_.schedule([this, selection, thumbnail_width, thumbnail_height, asked_after = requests_.latest()] {
                 answer_thumbnail(selection, thumbnail_width, thumbnail_height, asked_after);
@@ -149,13 +161,17 @@ void ScreenSharing::answer_thumbnail(CaptureSelection selection, int max_width, 
         std::scoped_lock lock(mutex_);
         overtaken = requests_.latest() != asked_after;
     }
-    CaptureThumbnailGrabbed grabbed { .selection = selection, .thumbnail = { } };
+    DesktopCaptureThumbnail thumbnail;
     if (!overtaken) {
-        grabbed.thumbnail
+        thumbnail
             = ScreenCapture::thumbnail(selection.kind, selection.id, max_width, max_height);
     }
     std::scoped_lock lock(mutex_);
-    emit_locked(std::move(grabbed));
+    worker_.schedule([this, selection, thumbnail = std::move(thumbnail)]() mutable {
+        if (callbacks_.on_thumbnail) {
+            callbacks_.on_thumbnail(selection, std::move(thumbnail));
+        }
+    });
 }
 
 void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing)
@@ -165,15 +181,19 @@ void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing
         std::scoped_lock lock(mutex_);
         overtaken = requests_.overtaken(request);
     }
-    const auto result = overtaken ? StartResult::Overtaken : start(sharing);
+    const auto result = overtaken ? StartResult::Overtaken : start(request, sharing);
     if (result != StartResult::Started) {
         LOG_INFO() << "Screen share: start " << request << " " << to_string(result);
     }
     std::scoped_lock lock(mutex_);
-    emit_locked(SharingStartFinished { .request = request, .result = result });
+    worker_.schedule([this, request, result] {
+        if (callbacks_.on_start_finished) {
+            callbacks_.on_start_finished(request, result);
+        }
+    });
 }
 
-StartResult ScreenSharing::start(const SharingRequest& request)
+StartResult ScreenSharing::start(uint64_t id, const SharingRequest& request)
 {
     WindowCaptureMethod method = kDefaultWindowCaptureMethod;
     {
@@ -184,7 +204,14 @@ StartResult ScreenSharing::start(const SharingRequest& request)
         }
         method = window_capture_method_;
     }
-    if (!hooks_.ready || !hooks_.ready()) {
+    const bool ready = callbacks_.ready && callbacks_.ready();
+    {
+        std::scoped_lock lock(mutex_);
+        if (requests_.overtaken(id)) {
+            return StartResult::Overtaken;
+        }
+    }
+    if (!ready) {
         return StartResult::NoSession;
     }
     if (!capture_.start(request.selection.kind, request.selection.id, request.fps,
@@ -203,14 +230,30 @@ StartResult ScreenSharing::start(const SharingRequest& request)
             return StartResult::Failed;
         }
     }
+    bool overtaken = false;
     {
         std::scoped_lock lock(mutex_);
-        system_audio_ = std::move(system_audio);
-        state_.start(request.share_audio, capture_.paused());
-        emit_locked(SharingChanged { state_.state() });
+        overtaken = requests_.overtaken(id);
+        if (!overtaken) {
+            system_audio_ = std::move(system_audio);
+            state_.start(request.share_audio, capture_.paused());
+            worker_.schedule([this, state = state_.state()] {
+                if (callbacks_.on_changed) {
+                    callbacks_.on_changed(state);
+                }
+            });
+        }
     }
-    if (hooks_.on_changed) {
-        hooks_.on_changed();
+    if (overtaken) {
+        capture_.stop();
+        if (system_audio) {
+            system_audio->stop();
+        }
+        framer_.reset();
+        return StartResult::Overtaken;
+    }
+    if (callbacks_.on_publication_changed) {
+        callbacks_.on_publication_changed();
     }
     return StartResult::Started;
 }
@@ -226,7 +269,11 @@ void ScreenSharing::stop()
         was_sharing = state_.stop();
         preview = preview_enabled_;
         if (was_sharing) {
-            emit_locked(SharingChanged { state_.state() });
+            worker_.schedule([this, state = state_.state()] {
+                if (callbacks_.on_changed) {
+                    callbacks_.on_changed(state);
+                }
+            });
         }
     }
     capture_.stop();
@@ -241,8 +288,8 @@ void ScreenSharing::stop()
     if (!was_sharing) {
         return;
     }
-    if (hooks_.on_changed) {
-        hooks_.on_changed();
+    if (callbacks_.on_publication_changed) {
+        callbacks_.on_publication_changed();
     }
     if (preview && callbacks_.on_local_frame_removed) {
         callbacks_.on_local_frame_removed();
@@ -304,14 +351,6 @@ void ScreenSharing::stop_after_capture_ended()
     }
     LOG_WARNING() << "Desktop capture ended; stopping the screen share";
     stop();
-}
-
-void ScreenSharing::emit_locked(SharingEvent event)
-{
-    if (!callbacks_.on_event) {
-        return;
-    }
-    worker_.schedule([this, event = std::move(event)] { callbacks_.on_event(event); });
 }
 
 void ScreenSharing::submit_system_audio(const float* samples, size_t frames, size_t channels)

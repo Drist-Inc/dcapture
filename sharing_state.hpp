@@ -1,9 +1,5 @@
 #pragma once
 
-#include "utils/log.hpp"
-
-#include <utility>
-
 namespace driscord::media {
 
 class SharingState final {
@@ -35,8 +31,14 @@ public:
     [[nodiscard]] State state() const;
 
 private:
-    State state_ = State::Off;
-    bool audio_ = false;
+    enum class Phase {
+        Off,
+        Screen,
+        PausedScreen,
+        ScreenWithAudio,
+        PausedScreenWithAudio,
+    };
+    Phase phase_ = Phase::Off;
 };
 
 }

@@ -4,12 +4,12 @@
 #include "media/video/screen/session.hpp"
 
 #include "api/media_stream_interface.h"
-#include "api/video/adapted_video_track_source.h"
 #include "api/video/i420_buffer.h"
-#include "common_video/include/video_frame_buffer_pool.h"
+#include "media/video/video_source.hpp"
 #include "modules/desktop_capture/desktop_capturer.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,7 +24,7 @@
 namespace driscord::media::detail {
 
 class DesktopVideoSource
-    : public webrtc::AdaptedVideoTrackSource,
+    : public VideoSource,
       private webrtc::DesktopCapturer::Callback {
 public:
     enum class CaptureState {
@@ -69,31 +69,20 @@ public:
     [[nodiscard]] bool capture_failed() const noexcept;
     [[nodiscard]] bool capture_paused() const noexcept;
 
-    webrtc::MediaSourceInterface::SourceState state() const override;
-    bool remote() const override;
     bool is_screencast() const override;
     std::optional<bool> needs_denoising() const override;
 
 private:
-    struct Adaptation {
-        int width = 0;
-        int height = 0;
-        int crop_width = 0;
-        int crop_height = 0;
-        int crop_x = 0;
-        int crop_y = 0;
-    };
-
     static std::unique_ptr<webrtc::DesktopCapturer> make_capturer(
         DesktopCaptureKind kind,
         WindowCaptureMethod window_method = WindowCaptureMethod::Gdi);
+    void run_capture(DesktopCaptureKind kind, webrtc::DesktopCapturer::SourceId source_id,
+        int max_fps, WindowCaptureMethod window_method, const std::function<void(bool)>& ready);
+    bool capture_tick(webrtc::DesktopCapturer& capturer, bool hidden, int max_fps,
+        std::chrono::steady_clock::time_point& deadline);
     void report_error(std::string message) const;
     void OnCaptureResult(webrtc::DesktopCapturer::Result result,
         std::unique_ptr<webrtc::DesktopFrame> frame) override;
-    std::optional<Adaptation> adapt(int width, int height, int64_t timestamp_us);
-    void emit(const webrtc::scoped_refptr<webrtc::I420Buffer>& input,
-        const Adaptation& adaptation,
-        int64_t timestamp_us);
     void repeat_held_frame(int64_t timestamp_us);
 
     const ErrorCallback on_error_;
@@ -103,7 +92,6 @@ private:
     std::thread capture_thread_;
     std::atomic<CaptureState> capture_state_ { CaptureState::Stopped };
     std::pair<int, int> max_resolution_ { 0, 0 };
-    webrtc::VideoFrameBufferPool buffer_pool_;
     webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
     CaptureHold hold_ { CaptureHold::Clock::now() };
 };

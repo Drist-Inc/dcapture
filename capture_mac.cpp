@@ -1,0 +1,51 @@
+#include "media/video/screen/video_source.hpp"
+
+#include "modules/desktop_capture/desktop_capture_options.h"
+#include "modules/desktop_capture/desktop_frame.h"
+#include "utils/log.hpp"
+
+namespace driscord::media::detail {
+
+bool DesktopVideoSource::portal_available() { return false; }
+
+std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(
+    DesktopCaptureKind kind,
+    [[maybe_unused]] WindowCaptureMethod window_method)
+{
+    auto options = webrtc::DesktopCaptureOptions::CreateDefault();
+    switch (kind) {
+    case DesktopCaptureKind::Screen:
+        return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+    case DesktopCaptureKind::Window:
+        return webrtc::DesktopCapturer::CreateWindowCapturer(options);
+    case DesktopCaptureKind::Portal:
+        return nullptr;
+    }
+    LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
+    return nullptr;
+}
+
+void DesktopVideoSource::run_capture(DesktopCaptureKind kind,
+    webrtc::DesktopCapturer::SourceId source_id, int max_fps,
+    WindowCaptureMethod window_method, const std::function<void(bool)>& ready)
+{
+    auto capturer = make_capturer(kind, window_method);
+    if (!capturer) {
+        ready(false);
+        report_error("Google WebRTC desktop capturer is unavailable");
+        return;
+    }
+    if (!capturer->SelectSource(source_id)) {
+        ready(false);
+        report_error("Google WebRTC desktop source selection failed");
+        return;
+    }
+    capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
+    capturer->Start(this);
+    ready(true);
+    auto deadline = std::chrono::steady_clock::now();
+    while (capture_tick(*capturer, false, max_fps, deadline)) {
+    }
+}
+
+}

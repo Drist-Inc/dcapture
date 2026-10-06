@@ -73,6 +73,7 @@ namespace driscord::media::detail {
                          int max_fps,
                          WindowCaptureMethod window_method,
                          const std::function<void(bool)>& ready);
+        static void wait_until(std::chrono::steady_clock::time_point deadline);
         bool capture_tick(webrtc::DesktopCapturer& capturer,
                           bool hidden,
                           int max_fps,

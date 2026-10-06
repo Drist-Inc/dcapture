@@ -42,6 +42,26 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::portal_available() { return false; }
 
+    void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            return;
+        }
+        LARGE_INTEGER due{};
+        due.QuadPart =
+            -std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>>(remaining).count();
+        const HANDLE timer =
+            CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        const bool waited = timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+                            WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
+        if (timer) {
+            CloseHandle(timer);
+        }
+        if (!waited) {
+            std::this_thread::sleep_until(deadline);
+        }
+    }
+
     std::unique_ptr<webrtc::DesktopCapturer>
     DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();

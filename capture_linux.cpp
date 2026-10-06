@@ -55,6 +55,10 @@ namespace {
 
 namespace driscord::media::detail {
 
+    void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::this_thread::sleep_until(deadline);
+    }
+
     bool DesktopVideoSource::portal_available() {
 #if defined(WEBRTC_USE_PIPEWIRE)
         return webrtc::BaseCapturerPipeWire::IsSupported();

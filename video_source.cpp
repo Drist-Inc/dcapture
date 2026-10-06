@@ -306,7 +306,7 @@ namespace driscord::media::detail {
         }
         deadline =
             std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), std::chrono::steady_clock::now());
-        std::this_thread::sleep_until(deadline);
+        wait_until(deadline);
         return capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused;
     }
 

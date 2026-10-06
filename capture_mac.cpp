@@ -8,6 +8,10 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::portal_available() { return false; }
 
+    void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::this_thread::sleep_until(deadline);
+    }
+
     std::unique_ptr<webrtc::DesktopCapturer>
     DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();

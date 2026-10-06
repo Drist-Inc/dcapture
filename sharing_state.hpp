@@ -1,6 +1,12 @@
 #pragma once
 
+#include "config.hpp"
+
+#include <vector>
+
 namespace driscord::media {
+
+    [[nodiscard]] std::vector<stream_defaults::ScreenResolution> fitting_screen_resolutions(int width, int height);
 
     class SharingState final {
     public:

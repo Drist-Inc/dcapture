@@ -2,9 +2,22 @@
 
 #include "utils/log.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace driscord::media {
+
+    std::vector<stream_defaults::ScreenResolution> fitting_screen_resolutions(int width, int height) {
+        std::vector<stream_defaults::ScreenResolution> fitting;
+        std::ranges::copy_if(
+            stream_defaults::kScreenResolutions,
+            std::back_inserter(fitting),
+            [width, height](const auto& preset) { return preset.width <= width && preset.height <= height; });
+        if (fitting.empty()) {
+            fitting.push_back(stream_defaults::kScreenResolutions.back());
+        }
+        return fitting;
+    }
 
     void SharingState::start(bool audio, bool capture_paused) {
         phase_ = audio ? (capture_paused ? Phase::PausedScreenWithAudio : Phase::ScreenWithAudio)

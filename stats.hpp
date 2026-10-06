@@ -12,6 +12,9 @@
 
 namespace driscord::media {
 
+    [[nodiscard]] std::string
+    screen_stats_log(const SessionStats& current, const SessionStats& previous, double seconds);
+
     class ScreenStatsTracker final {
     public:
         using TimePoint = std::chrono::steady_clock::time_point;
@@ -23,6 +26,7 @@ namespace driscord::media {
 
         void forget(const std::string& peer_id);
         void reset_session();
+        [[nodiscard]] uint64_t generation() const;
 
         [[nodiscard]] ScreenStreamStats poll(std::string_view peer_id,
                                              bool session_available,

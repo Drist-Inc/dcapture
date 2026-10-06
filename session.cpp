@@ -138,6 +138,11 @@ namespace driscord::media {
             }
             static constexpr std::array<std::string_view, 3> kScreenCodecs{"AV1", "VP9", "VP8"};
             detail::prefer_codecs(*runtime->factory, *video_sender.value(), kScreenCodecs, "screen");
+            auto video_parameters = video_sender.value()->sender()->GetParameters();
+            video_parameters.degradation_preference = webrtc::DegradationPreference::BALANCED;
+            if (const auto error = video_sender.value()->sender()->SetParameters(video_parameters); !error.ok()) {
+                LOG_WARNING() << detail::rtc_error_message("screen degradation preference failed", error);
+            }
             auto audio_sender = detail::add_send_transceiver(*new_pc,
                                                              new_audio_track,
                                                              "driscord-screen",

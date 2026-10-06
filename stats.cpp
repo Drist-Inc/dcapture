@@ -1,10 +1,13 @@
 #include "media/video/screen/stats.hpp"
 
+#include "utils/log.hpp"
 #include "utils/match.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 namespace {
@@ -96,11 +99,87 @@ namespace {
     bool stale(const std::optional<TimePoint>& sampled_at, TimePoint now) {
         return sampled_at && now - *sampled_at > ScreenStatsTracker::kStaleAfter;
     }
+
+    std::string_view quality_limitation_name(QualityLimitation reason) {
+        switch (reason) {
+            case QualityLimitation::None:
+                return "none";
+            case QualityLimitation::Cpu:
+                return "cpu";
+            case QualityLimitation::Bandwidth:
+                return "bandwidth";
+            case QualityLimitation::Other:
+                return "other";
+        }
+        LOG_ERROR() << "Screen stats: unknown quality limitation " << static_cast<int>(reason);
+        return "unknown";
+    }
 } // namespace
 
 namespace driscord::media {
 
+    std::string screen_stats_log(const SessionStats& current, const SessionStats& previous, double seconds) {
+        std::ostringstream log;
+        log << std::fixed << std::setprecision(2) << "Screen stats: interval_s=" << seconds;
+        const auto optional_value = [&log](std::optional<double> value, double scale = 1.0) {
+            if (value) {
+                log << *value * scale;
+            } else {
+                log << "n/a";
+            }
+        };
+        log << " available_outgoing_bitrate_bps=";
+        optional_value(current.candidate_pair.available_outgoing_bitrate_bps);
+        log << " rtt_ms=";
+        optional_value(current.candidate_pair.current_round_trip_time_seconds, 1000.0);
+
+        for (const auto& stream : current.outbound) {
+            const auto* video = stream.video();
+            if (!video) {
+                continue;
+            }
+            log << " outbound[mid=" << stream.mid << " fps=" << video->frames_per_second
+                << " size=" << video->frame_width << 'x' << video->frame_height
+                << " quality_limitation=" << quality_limitation_name(video->quality_limitation_reason)
+                << " target_bitrate_bps=";
+            optional_value(stream.target_bitrate_bps);
+            const auto before = std::ranges::find(previous.outbound, stream.mid, &OutboundRtpStream::mid);
+            if (seconds > 0 && before != previous.outbound.end() && before->video()) {
+                log << " cpu_delta_s=" << gain(*video, *before->video(), &OutboundVideo::quality_limitation_cpu_seconds)
+                    << " bandwidth_delta_s="
+                    << gain(*video, *before->video(), &OutboundVideo::quality_limitation_bandwidth_seconds)
+                    << " kbps=" << gain(stream, *before, &OutboundRtpStream::bytes_sent) * 8.0 / seconds / 1000.0
+                    << " nack_delta=" << gain(stream, *before, &OutboundRtpStream::nack_count)
+                    << " pli_delta=" << gain(*video, *before->video(), &OutboundVideo::pli_count);
+            } else {
+                log << " deltas=n/a";
+            }
+            log << ']';
+        }
+        for (const auto& stream : current.inbound) {
+            const auto* video = stream.video();
+            if (!video) {
+                continue;
+            }
+            log << " inbound[mid=" << stream.mid << " fps=" << video->frames_per_second;
+            const auto* before = previous.find_inbound(stream.mid);
+            if (seconds > 0 && before && before->video()) {
+                const auto gained = interval(stream, *before);
+                log << " packets_lost_delta=" << gained.packets_lost
+                    << " frames_dropped_delta=" << gained.frames_dropped
+                    << " kbps=" << gained.bytes_received * 8.0 / seconds / 1000.0 << " jitter_buffer_ms=";
+                optional_value(delays(gained.buffer).actual_ms);
+            } else {
+                log << " deltas=n/a";
+            }
+            log << ']';
+        }
+        return log.str();
+    }
+
     void ScreenStatsTracker::forget(const std::string& peer_id) { cache_by_peer_.erase(peer_id); }
+
+    uint64_t ScreenStatsTracker::generation() const { return session_generation_; }
 
     void ScreenStatsTracker::reset_session() {
         cache_by_peer_.clear();

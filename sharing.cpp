@@ -76,19 +76,14 @@ namespace driscord::media {
 
     void ScreenSharing::set_local_preview_enabled(bool enabled) {
         worker_.schedule([this, enabled] {
-            bool sharing = false;
             {
                 std::scoped_lock lock(mutex_);
                 if (preview_enabled_ == enabled) {
                     return;
                 }
                 preview_enabled_ = enabled;
-                sharing = state_.active();
             }
             capture_.set_preview_enabled(enabled);
-            if (!enabled && sharing && callbacks_.on_local_frame_removed) {
-                callbacks_.on_local_frame_removed();
-            }
         });
     }
 
@@ -247,12 +242,10 @@ namespace driscord::media {
     void ScreenSharing::stop() {
         std::unique_ptr<SystemAudioCapture> system_audio;
         bool was_sharing = false;
-        bool preview = false;
         {
             std::scoped_lock lock(mutex_);
             system_audio = std::move(system_audio_);
             was_sharing = state_.stop();
-            preview = preview_enabled_;
             if (was_sharing) {
                 worker_.schedule([this, state = state_.state()] {
                     if (callbacks_.on_changed) {
@@ -272,7 +265,7 @@ namespace driscord::media {
         if (callbacks_.on_publication_changed) {
             callbacks_.on_publication_changed();
         }
-        if (preview && callbacks_.on_local_frame_removed) {
+        if (callbacks_.on_local_frame_removed) {
             callbacks_.on_local_frame_removed();
         }
     }

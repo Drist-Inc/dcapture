@@ -257,10 +257,22 @@ namespace driscord::media {
             return;
         }
 
+        std::string decoder;
+        bool decoder_hardware = false;
+        for (const auto& stream : streams) {
+            const auto* decoded = stream.video();
+            if (decoded && !decoded->decoder_implementation.empty()) {
+                decoder = decoded->decoder_implementation;
+                decoder_hardware = decoded->power_efficient_decoder;
+                break;
+            }
+        }
         const auto previous_at = std::exchange(cache.sampled_at, now);
         cache.streams = std::move(streams);
         if (!previous_at) {
             cache.stats = ScreenStreamStats{};
+            cache.stats.video.decoder = std::move(decoder);
+            cache.stats.video.decoder_hardware = decoder_hardware;
             return;
         }
 
@@ -275,6 +287,8 @@ namespace driscord::media {
                     .frames_decoded_per_second = per_second(video.frames_decoded, seconds),
                     .frames_dropped_per_second = per_second(video.frames_dropped, seconds),
                     .key_frames_per_second = per_second(video.key_frames_decoded, seconds),
+                    .decoder = std::move(decoder),
+                    .decoder_hardware = decoder_hardware,
                     .delays = delays(video.buffer),
                 },
             .audio =

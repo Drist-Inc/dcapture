@@ -78,6 +78,7 @@ namespace driscord::media::detail {
             case DesktopCaptureKind::Portal:
 #if defined(WEBRTC_USE_PIPEWIRE)
                 options.set_allow_pipewire(true);
+                options.set_prefer_cursor_embedded(true);
                 return webrtc::DesktopCapturer::CreateGenericCapturer(options);
 #else
                 return nullptr;

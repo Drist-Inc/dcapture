@@ -1,5 +1,6 @@
 #include "media/video/screen/video_source.hpp"
 
+#include "modules/desktop_capture/desktop_and_cursor_composer.h"
 #include "modules/desktop_capture/desktop_capture_options.h"
 #include "modules/desktop_capture/desktop_frame.h"
 #include "utils/log.hpp"
@@ -36,6 +37,28 @@ namespace {
         bool initialized_;
     };
 
+    using namespace driscord::media;
+
+    std::unique_ptr<webrtc::DesktopCapturer> make_raw_capturer(DesktopCaptureKind kind,
+                                                               [[maybe_unused]] WindowCaptureMethod window_method,
+                                                               webrtc::DesktopCaptureOptions& options) {
+        switch (kind) {
+            case DesktopCaptureKind::Screen:
+#if defined(RTC_ENABLE_WIN_WGC)
+                options.set_allow_wgc_screen_capturer(window_method == WindowCaptureMethod::Wgc);
+#endif
+                return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+            case DesktopCaptureKind::Window:
+#if defined(RTC_ENABLE_WIN_WGC)
+                options.set_allow_wgc_window_capturer(window_method == WindowCaptureMethod::Wgc);
+#endif
+                return webrtc::DesktopCapturer::CreateWindowCapturer(options);
+            case DesktopCaptureKind::Portal:
+                return nullptr;
+        }
+        LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
+        return nullptr;
+    }
 } // namespace
 
 namespace driscord::media::detail {
@@ -62,25 +85,14 @@ namespace driscord::media::detail {
         }
     }
 
-    std::unique_ptr<webrtc::DesktopCapturer>
-    DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
+    std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
+                                                                               WindowCaptureMethod window_method) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
-        switch (kind) {
-            case DesktopCaptureKind::Screen:
-#if defined(RTC_ENABLE_WIN_WGC)
-                options.set_allow_wgc_screen_capturer(window_method == WindowCaptureMethod::Wgc);
-#endif
-                return webrtc::DesktopCapturer::CreateScreenCapturer(options);
-            case DesktopCaptureKind::Window:
-#if defined(RTC_ENABLE_WIN_WGC)
-                options.set_allow_wgc_window_capturer(window_method == WindowCaptureMethod::Wgc);
-#endif
-                return webrtc::DesktopCapturer::CreateWindowCapturer(options);
-            case DesktopCaptureKind::Portal:
-                return nullptr;
-        }
-        LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
-        return nullptr;
+        options.set_prefer_cursor_embedded(true);
+        auto capturer = make_raw_capturer(kind, window_method, options);
+        if (!capturer)
+            return nullptr;
+        return std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
     }
 
     void DesktopVideoSource::run_capture(DesktopCaptureKind kind,

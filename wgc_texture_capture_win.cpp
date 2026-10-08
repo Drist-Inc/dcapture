@@ -167,8 +167,7 @@ namespace driscord::media::detail {
             ComPtr<WGC::IDirect3D11CaptureFrame> next;
             const HRESULT status = frame_pool->TryGetNextFrame(&next);
             if (FAILED(status)) {
-                RTC_LOG(LS_WARNING) << "WGC textures: TryGetNextFrame 0x" << std::hex
-                                    << static_cast<unsigned long>(status);
+                RTC_LOG(LS_WARNING) << "WGC textures: " << describe("TryGetNextFrame", status);
                 return Poll::Failed;
             }
             if (!next)
@@ -191,7 +190,7 @@ namespace driscord::media::detail {
         if (content.Width != size.Width || content.Height != size.Height) {
             const HRESULT status = frame_pool->Recreate(direct3d_device.Get(), kPixelFormat, kPoolBuffers, content);
             if (FAILED(status)) {
-                RTC_LOG(LS_WARNING) << "WGC textures: Recreate 0x" << std::hex << static_cast<unsigned long>(status);
+                RTC_LOG(LS_WARNING) << "WGC textures: " << describe("Recreate", status);
                 return Poll::Failed;
             }
             size = content;
@@ -205,8 +204,7 @@ namespace driscord::media::detail {
         if (!textures || textures_size.Width != content.Width || textures_size.Height != content.Height) {
             auto fresh = std::make_shared<D3d11TexturePool>(d3d, content.Width, content.Height);
             if (auto created = fresh->create_slots(kCaptureTextureSlots); !created) {
-                RTC_LOG(LS_WARNING) << "WGC textures: slots 0x" << std::hex
-                                    << static_cast<unsigned long>(created.error());
+                RTC_LOG(LS_WARNING) << "WGC textures: " << describe("slots", created.error());
                 return Poll::Failed;
             }
             textures = std::move(fresh);

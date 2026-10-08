@@ -59,7 +59,9 @@ namespace driscord::media::detail {
 
         void OnCaptureResult(webrtc::DesktopCapturer::Result result,
                              std::unique_ptr<webrtc::DesktopFrame> frame) override;
-        bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us);
+        bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                           int64_t timestamp_us,
+                           Preview preview = Preview::Include);
         bool submit_bgra(std::span<const uint8_t> bgra,
                          int width,
                          int height,

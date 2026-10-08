@@ -100,9 +100,10 @@ namespace driscord::media::detail {
         auto capturer = make_raw_capturer(kind, window_method, options);
         if (!capturer)
             return nullptr;
+        capturer = std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
         if (on_preview)
             capturer = make_preview_capturer(std::move(capturer), std::move(on_preview));
-        return std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
+        return capturer;
     }
 
     void DesktopVideoSource::run_capture(DesktopCaptureKind kind,
@@ -112,13 +113,20 @@ namespace driscord::media::detail {
                                          const std::function<void(bool)>& ready) {
         CaptureThreadContext context;
         struct WindowCaptureCallback final : webrtc::DesktopCapturer::Callback {
+            enum class Output
+            {
+                Track,
+                Preview
+            };
             enum class Fallback
             {
                 Unavailable,
                 Available,
-                Requested
+                Requested,
+                Failed
             };
             DesktopVideoSource& source;
+            Output output = Output::Track;
             Fallback fallback = Fallback::Unavailable;
 
             explicit WindowCaptureCallback(DesktopVideoSource& value)
@@ -130,15 +138,10 @@ namespace driscord::media::detail {
                     fallback = Fallback::Requested;
                     return;
                 }
-                source.OnCaptureResult(result, std::move(frame));
+                if (output == Output::Track)
+                    source.OnCaptureResult(result, std::move(frame));
             }
         } callback(*this);
-#if defined(RTC_ENABLE_WIN_WGC)
-        if (kind == DesktopCaptureKind::Screen ||
-            (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc)) {
-            callback.fallback = WindowCaptureCallback::Fallback::Available;
-        }
-#endif
         const auto on_preview = [this](const webrtc::DesktopFrame& frame) {
             if (frame.data() && frame.size().width() > 0 && frame.size().height() > 0 && frame.stride() > 0)
                 publish_preview(
@@ -149,6 +152,11 @@ namespace driscord::media::detail {
                     webrtc::TimeMicros());
         };
         const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
+#if defined(RTC_ENABLE_WIN_WGC)
+            if (kind == DesktopCaptureKind::Screen ||
+                (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc))
+                callback.fallback = WindowCaptureCallback::Fallback::Available;
+#endif
             auto started = make_capturer(kind,
                                          kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method,
                                          on_preview);
@@ -183,6 +191,10 @@ namespace driscord::media::detail {
         ready(true);
         bool texture_seen = false;
         const std::function<void()> texture_probe = [&] {
+            // Preserve the capture's RGB pixels and cursor without reading back
+            // the encoder's YUV textures.
+            if (capturer)
+                capturer->CaptureFrame();
             const auto now = CaptureHold::Clock::now();
             webrtc::scoped_refptr<D3d11FrameBuffer> frame;
             switch (textures->poll(frame)) {
@@ -193,7 +205,7 @@ namespace driscord::media::detail {
                         return;
                     }
                     hold_.on_live(now);
-                    (void) submit_native(frame, webrtc::TimeMicros());
+                    (void) submit_native(frame, webrtc::TimeMicros(), Preview::Skip);
                     return;
                 case WgcTextureCapture::Poll::NoFrame:
                     if (!texture_seen) {
@@ -216,6 +228,17 @@ namespace driscord::media::detail {
                 LOG_INFO() << "Screen capture: hardware video encoding is off or lost; capturing on the CPU";
                 textures.reset();
             }
+            callback.output = textures ? WindowCaptureCallback::Output::Preview : WindowCaptureCallback::Output::Track;
+            if (textures && !preview_enabled_) {
+                capturer.reset();
+                callback.fallback = WindowCaptureCallback::Fallback::Available;
+            } else if (textures && !capturer && callback.fallback != WindowCaptureCallback::Fallback::Failed) {
+                capturer = cpu_capturer();
+                if (!capturer) {
+                    callback.fallback = WindowCaptureCallback::Fallback::Failed;
+                    report_error("The local RGB preview capturer is unavailable");
+                }
+            }
             if (!textures && !capturer) {
                 LOG_WARNING() << "Screen capture: Direct3D 11 textures failed; capturing on the CPU";
                 capturer = cpu_capturer();
@@ -229,11 +252,17 @@ namespace driscord::media::detail {
                 LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
                 capturer = make_capturer(kind, WindowCaptureMethod::Gdi, on_preview);
                 if (!capturer || !capturer->SelectSource(source_id)) {
-                    OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
-                    break;
+                    capturer.reset();
+                    if (!textures) {
+                        OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
+                        break;
+                    }
+                    callback.fallback = WindowCaptureCallback::Fallback::Failed;
+                    report_error("The local RGB preview fallback is unavailable");
+                } else {
+                    capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
+                    capturer->Start(&callback);
                 }
-                capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-                capturer->Start(&callback);
             }
             if (!capture_tick(textures ? texture_probe : cpu_probe,
                               kind == DesktopCaptureKind::Window && window_hidden(source_id),

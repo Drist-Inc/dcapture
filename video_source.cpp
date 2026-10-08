@@ -121,15 +121,16 @@ namespace driscord::media::detail {
     }
 
     bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
-                                           int64_t timestamp_us) {
+                                           int64_t timestamp_us,
+                                           Preview preview) {
         if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
             return false;
         }
-        if (preview_enabled_ && on_preview_) {
+        if (preview == Preview::Include && preview_enabled_ && on_preview_) {
             const auto size =
                 fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
-            auto preview = frame->Scale(size.width, size.height);
-            const auto i420 = preview ? preview->ToI420() : nullptr;
+            auto scaled = frame->Scale(size.width, size.height);
+            const auto i420 = scaled ? scaled->ToI420() : nullptr;
             if (i420) {
                 const int stride = size.width * 4;
                 auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * size.height);

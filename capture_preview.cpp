@@ -5,7 +5,7 @@
 #include <utility>
 
 namespace {
-    // Tap pixels before DesktopAndCursorComposer adds the outgoing cursor.
+    // Tap owned preview pixels before the outgoing frame is converted to YUV.
     class PreviewCapturer final
         : public webrtc::DesktopCapturer
         , private webrtc::DesktopCapturer::Callback {

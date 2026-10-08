@@ -88,7 +88,6 @@ namespace driscord::media {
         std::unique_ptr<SystemAudioCapture> system_audio_;
         WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
         int default_fps_ = kDefaultScreenFps;
-        // The client leaves local screen preview disabled to avoid self-capture feedback.
         bool preview_enabled_ = false;
         SystemAudioFramer framer_;
         utils::DelayedWorker worker_;

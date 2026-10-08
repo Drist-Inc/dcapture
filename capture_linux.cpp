@@ -122,7 +122,7 @@ namespace driscord::media::detail {
 #if defined(WEBRTC_USE_X11)
             hidden = kind == DesktopCaptureKind::Window && window_hidden(source_id, display);
 #endif
-            if (!capture_tick(*capturer, hidden, max_fps, deadline)) {
+            if (!capture_tick([&capturer] { capturer->CaptureFrame(); }, hidden, max_fps, deadline)) {
                 break;
             }
         } while (true);

@@ -23,6 +23,8 @@
 
 namespace driscord::media::detail {
 
+    struct D3dDevice;
+
     class DesktopVideoSource
         : public VideoSource
         , private webrtc::DesktopCapturer::Callback {
@@ -40,15 +42,18 @@ namespace driscord::media::detail {
         using ErrorCallback = std::function<void(std::string)>;
         using EndedCallback = std::function<void()>;
         using PausedCallback = std::function<void(bool paused)>;
+        using GpuDeviceProvider = std::function<std::shared_ptr<D3dDevice>()>;
 
         DesktopVideoSource(ErrorCallback on_error,
                            EndedCallback on_capture_ended,
-                           PausedCallback on_capture_paused = {});
+                           PausedCallback on_capture_paused = {},
+                           GpuDeviceProvider gpu_device = {});
         ~DesktopVideoSource() override;
 
         void OnCaptureResult(webrtc::DesktopCapturer::Result result,
                              std::unique_ptr<webrtc::DesktopFrame> frame) override;
         bool submit_bgra(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
+        bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us);
 
         [[nodiscard]] static bool portal_available();
         [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
@@ -76,7 +81,7 @@ namespace driscord::media::detail {
                          WindowCaptureMethod window_method,
                          const std::function<void(bool)>& ready);
         static void wait_until(std::chrono::steady_clock::time_point deadline);
-        bool capture_tick(webrtc::DesktopCapturer& capturer,
+        bool capture_tick(const std::function<void()>& probe,
                           bool hidden,
                           int max_fps,
                           std::chrono::steady_clock::time_point& deadline);
@@ -87,11 +92,12 @@ namespace driscord::media::detail {
         const ErrorCallback on_error_;
         const EndedCallback on_capture_ended_;
         const PausedCallback on_capture_paused_;
+        const GpuDeviceProvider gpu_device_;
         std::mutex mutex_;
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::pair<int, int> max_resolution_{0, 0};
-        webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame_;
         std::pair<int, int> held_source_size_{0, 0};
         CaptureHold hold_{CaptureHold::Clock::now()};
     };

@@ -1,5 +1,6 @@
 #include "media/video/screen/video_source.hpp"
 #include "media/media_config.hpp"
+#include "media/video/gpu/frame_geometry.hpp"
 
 #include "utils/log.hpp"
 
@@ -27,21 +28,6 @@ namespace {
     constexpr bool kCaptureReportsDamage = true;
 #endif
 
-    struct FrameSize {
-        int width = 0;
-        int height = 0;
-    };
-
-    FrameSize fit_within(int width, int height, int max_width, int max_height) {
-        const double scale = std::min({1.0,
-                                       static_cast<double>(max_width) / static_cast<double>(width),
-                                       static_cast<double>(max_height) / static_cast<double>(height)});
-        return {
-            .width = std::max(1, static_cast<int>(std::floor(static_cast<double>(width) * scale))),
-            .height = std::max(1, static_cast<int>(std::floor(static_cast<double>(height) * scale))),
-        };
-    }
-
     std::optional<webrtc::DesktopCapturer::SourceId> to_native_source_id(int64_t source_id) {
         const auto native_id = static_cast<webrtc::DesktopCapturer::SourceId>(source_id);
         if (static_cast<int64_t>(native_id) != source_id) {
@@ -56,11 +42,13 @@ namespace driscord::media::detail {
 
     DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
                                            EndedCallback on_capture_ended,
-                                           PausedCallback on_capture_paused)
+                                           PausedCallback on_capture_paused,
+                                           GpuDeviceProvider gpu_device)
         : VideoSource()
         , on_error_(std::move(on_error))
         , on_capture_ended_(std::move(on_capture_ended))
-        , on_capture_paused_(std::move(on_capture_paused)) {}
+        , on_capture_paused_(std::move(on_capture_paused))
+        , gpu_device_(std::move(gpu_device)) {}
 
     DesktopVideoSource::~DesktopVideoSource() { stop_capture(); }
 
@@ -124,13 +112,46 @@ namespace driscord::media::detail {
         return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
     }
 
+    bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                           int64_t timestamp_us) {
+        if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
+            return false;
+        }
+        std::pair<int, int> limits;
+        {
+            std::scoped_lock lock(mutex_);
+            limits = max_resolution_;
+        }
+        const auto [max_width, max_height] = limits;
+        const auto fitted = max_width > 0 && max_height > 0
+                                ? fit_within(frame->width(), frame->height(), max_width, max_height)
+                                : FrameSize{frame->width(), frame->height()};
+        const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
+        if (!adaptation) {
+            return false;
+        }
+        auto input = frame;
+        if (fitted.width != frame->width() || fitted.height != frame->height()) {
+            input = frame->Scale(fitted.width, fitted.height);
+            if (!input) {
+                return false;
+            }
+        }
+        {
+            std::scoped_lock lock(mutex_);
+            held_frame_ = input;
+            held_source_size_ = {frame->width(), frame->height()};
+        }
+        return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+    }
+
     bool DesktopVideoSource::matches_held_source(int width, int height) {
         std::scoped_lock lock(mutex_);
         return held_frame_ && held_source_size_ == std::pair{width, height};
     }
 
     void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us) {
-        webrtc::scoped_refptr<webrtc::I420Buffer> held;
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held;
         {
             std::scoped_lock lock(mutex_);
             held = held_frame_;
@@ -281,7 +302,7 @@ namespace driscord::media::detail {
         return true;
     }
 
-    bool DesktopVideoSource::capture_tick(webrtc::DesktopCapturer& capturer,
+    bool DesktopVideoSource::capture_tick(const std::function<void()>& probe,
                                           bool hidden,
                                           int max_fps,
                                           std::chrono::steady_clock::time_point& deadline) {
@@ -292,7 +313,7 @@ namespace driscord::media::detail {
         if (hidden) {
             hold_.on_hidden();
         } else if (hold_.should_probe(now)) {
-            capturer.CaptureFrame();
+            probe();
         }
         if (hold_.should_repeat(now)) {
             repeat_held_frame(webrtc::TimeMicros());

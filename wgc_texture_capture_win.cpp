@@ -1,0 +1,263 @@
+#include "media/video/screen/wgc_texture_capture_win.hpp"
+
+#include "media/media_config.hpp"
+#include "utils/log.hpp"
+
+#include "api/make_ref_counted.h"
+#include "modules/desktop_capture/win/screen_capture_utils.h"
+#include "rtc_base/logging.h"
+#include "rtc_base/time_utils.h"
+
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directX.direct3d11.interop.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+#include <wrl/wrappers/corewrappers.h>
+
+#include <roapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <format>
+#include <utility>
+
+namespace driscord::media::detail {
+    using Microsoft::WRL::ComPtr;
+    namespace WGC = ABI::Windows::Graphics::Capture;
+    using ABI::Windows::Foundation::IClosable;
+    using ABI::Windows::Graphics::SizeInt32;
+
+    namespace {
+        constexpr auto kPixelFormat =
+            ABI::Windows::Graphics::DirectX::DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized;
+        constexpr INT32 kPoolBuffers = 3;
+
+        template<typename T, size_t N>
+        HRESULT activation_factory(const wchar_t (&class_name)[N], ComPtr<T>& factory) {
+            Microsoft::WRL::Wrappers::HStringReference id(class_name);
+            return RoGetActivationFactory(id.Get(), IID_PPV_ARGS(&factory));
+        }
+
+        std::string describe(const char* operation, HRESULT status) {
+            return std::format("{} failed (0x{:08X})", operation, static_cast<unsigned long>(status));
+        }
+
+        template<typename T>
+        void close(const ComPtr<T>& object) {
+            ComPtr<IClosable> closable;
+            if (object && SUCCEEDED(object.As(&closable)))
+                closable->Close();
+        }
+
+        std::expected<ComPtr<WGC::IGraphicsCaptureItem>, std::string> create_item(DesktopCaptureKind kind,
+                                                                                  int64_t source_id) {
+            ComPtr<IGraphicsCaptureItemInterop> interop;
+            HRESULT status = activation_factory(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem, interop);
+            if (FAILED(status))
+                return std::unexpected(describe("GraphicsCaptureItem factory", status));
+            ComPtr<WGC::IGraphicsCaptureItem> item;
+            switch (kind) {
+                case DesktopCaptureKind::Screen: {
+                    HMONITOR monitor = nullptr;
+                    if (!webrtc::GetHmonitorFromDeviceIndex(static_cast<intptr_t>(source_id), &monitor))
+                        return std::unexpected("the screen has no single monitor");
+                    status = interop->CreateForMonitor(monitor, IID_PPV_ARGS(&item));
+                    break;
+                }
+                case DesktopCaptureKind::Window:
+                    status = interop->CreateForWindow(reinterpret_cast<HWND>(static_cast<intptr_t>(source_id)),
+                                                      IID_PPV_ARGS(&item));
+                    break;
+                case DesktopCaptureKind::Portal:
+                    return std::unexpected("no portal on Windows");
+            }
+            if (FAILED(status) || !item)
+                return std::unexpected(describe("CreateForMonitor/CreateForWindow", status));
+            return item;
+        }
+    } // namespace
+
+    struct WgcTextureCapture::Impl {
+        std::expected<void, std::string>
+        start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id);
+        ~Impl();
+        Poll poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
+        Poll take(WGC::IDirect3D11CaptureFrame& captured, webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
+
+        std::shared_ptr<D3dDevice> d3d;
+        ComPtr<ID3D11DeviceContext> context;
+        ComPtr<WGC::IGraphicsCaptureItem> item;
+        ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> direct3d_device;
+        ComPtr<WGC::IDirect3D11CaptureFramePool> frame_pool;
+        ComPtr<WGC::IGraphicsCaptureSession> session;
+        EventRegistrationToken closed_token{};
+        std::shared_ptr<std::atomic<bool>> closed = std::make_shared<std::atomic<bool>>(false);
+        SizeInt32 size{};
+        SizeInt32 textures_size{};
+        std::shared_ptr<D3d11TexturePool> textures;
+    };
+
+    WgcTextureCapture::Impl::~Impl() {
+        if (item && closed_token.value)
+            item->remove_Closed(closed_token);
+        close(session);
+        close(frame_pool);
+    }
+
+    std::expected<void, std::string>
+    WgcTextureCapture::Impl::start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id) {
+        d3d = std::move(d3d_device);
+        d3d->device->GetImmediateContext(&context);
+        auto created = create_item(kind, source_id);
+        if (!created)
+            return std::unexpected(created.error());
+        item = std::move(*created);
+        ComPtr<IDXGIDevice> dxgi;
+        HRESULT status = d3d->device.As(&dxgi);
+        if (FAILED(status))
+            return std::unexpected(describe("IDXGIDevice", status));
+        ComPtr<IInspectable> inspectable;
+        status = CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), &inspectable);
+        if (FAILED(status))
+            return std::unexpected(describe("CreateDirect3D11DeviceFromDXGIDevice", status));
+        status = inspectable.As(&direct3d_device);
+        if (FAILED(status))
+            return std::unexpected(describe("IDirect3DDevice", status));
+        ComPtr<WGC::IDirect3D11CaptureFramePoolStatics> statics;
+        status = activation_factory(RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool, statics);
+        ComPtr<WGC::IDirect3D11CaptureFramePoolStatics2> statics2;
+        if (SUCCEEDED(status))
+            status = statics.As(&statics2);
+        if (FAILED(status))
+            return std::unexpected(describe("Direct3D11CaptureFramePool factory", status));
+        status = item->get_Size(&size);
+        if (FAILED(status) || size.Width <= 0 || size.Height <= 0)
+            return std::unexpected(describe("GraphicsCaptureItem size", status));
+        status = statics2->CreateFreeThreaded(direct3d_device.Get(), kPixelFormat, kPoolBuffers, size, &frame_pool);
+        if (FAILED(status))
+            return std::unexpected(describe("CreateFreeThreaded", status));
+        status = frame_pool->CreateCaptureSession(item.Get(), &session);
+        if (FAILED(status))
+            return std::unexpected(describe("CreateCaptureSession", status));
+        ComPtr<WGC::IGraphicsCaptureSession3> session3;
+        if (SUCCEEDED(session.As(&session3)))
+            session3->put_IsBorderRequired(false);
+        auto flag = closed;
+        auto handler = Microsoft::WRL::Callback<
+            ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>>(
+            [flag](WGC::IGraphicsCaptureItem*, IInspectable*) -> HRESULT {
+                flag->store(true);
+                return S_OK;
+            });
+        status = item->add_Closed(handler.Get(), &closed_token);
+        if (FAILED(status))
+            return std::unexpected(describe("add_Closed", status));
+        status = session->StartCapture();
+        if (FAILED(status))
+            return std::unexpected(describe("StartCapture", status));
+        return {};
+    }
+
+    WgcTextureCapture::Poll WgcTextureCapture::Impl::poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
+        if (closed->load() || FAILED(d3d->device->GetDeviceRemovedReason()))
+            return Poll::Failed;
+        ComPtr<WGC::IDirect3D11CaptureFrame> latest;
+        for (;;) {
+            ComPtr<WGC::IDirect3D11CaptureFrame> next;
+            const HRESULT status = frame_pool->TryGetNextFrame(&next);
+            if (FAILED(status)) {
+                RTC_LOG(LS_WARNING) << "WGC textures: TryGetNextFrame 0x" << std::hex
+                                    << static_cast<unsigned long>(status);
+                return Poll::Failed;
+            }
+            if (!next)
+                break;
+            close(latest);
+            latest = std::move(next);
+        }
+        if (!latest)
+            return Poll::NoFrame;
+        const Poll result = take(*latest.Get(), frame);
+        close(latest);
+        return result;
+    }
+
+    WgcTextureCapture::Poll WgcTextureCapture::Impl::take(WGC::IDirect3D11CaptureFrame& captured,
+                                                          webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
+        SizeInt32 content{};
+        if (FAILED(captured.get_ContentSize(&content)) || content.Width <= 0 || content.Height <= 0)
+            return Poll::NoFrame;
+        if (content.Width != size.Width || content.Height != size.Height) {
+            const HRESULT status = frame_pool->Recreate(direct3d_device.Get(), kPixelFormat, kPoolBuffers, content);
+            if (FAILED(status)) {
+                RTC_LOG(LS_WARNING) << "WGC textures: Recreate 0x" << std::hex << static_cast<unsigned long>(status);
+                return Poll::Failed;
+            }
+            size = content;
+        }
+        ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surface;
+        ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+        ComPtr<ID3D11Texture2D> source;
+        if (FAILED(captured.get_Surface(&surface)) || FAILED(surface.As(&access)) ||
+            FAILED(access->GetInterface(IID_PPV_ARGS(&source))))
+            return Poll::NoFrame;
+        if (!textures || textures_size.Width != content.Width || textures_size.Height != content.Height) {
+            auto fresh = std::make_shared<D3d11TexturePool>(d3d, content.Width, content.Height);
+            if (auto created = fresh->create_slots(kCaptureTextureSlots); !created) {
+                RTC_LOG(LS_WARNING) << "WGC textures: slots 0x" << std::hex
+                                    << static_cast<unsigned long>(created.error());
+                return Poll::Failed;
+            }
+            textures = std::move(fresh);
+            textures_size = content;
+        }
+        auto slot = textures->acquire();
+        if (!slot)
+            return Poll::NoFrame;
+        D3D11_TEXTURE2D_DESC desc{};
+        source->GetDesc(&desc);
+        const D3D11_BOX region{0,
+                               0,
+                               0,
+                               std::min(static_cast<UINT>(content.Width), desc.Width),
+                               std::min(static_cast<UINT>(content.Height), desc.Height),
+                               1};
+        context->CopySubresourceRegion(slot->texture.Get(), 0, 0, 0, 0, source.Get(), 0, &region);
+        frame = webrtc::make_ref_counted<D3d11FrameBuffer>(
+            textures,
+            std::move(slot),
+            TextureView{{0, 0, content.Width, content.Height}, content.Width, content.Height});
+        return Poll::Frame;
+    }
+
+    bool WgcTextureCapture::supported() {
+        ComPtr<WGC::IGraphicsCaptureSessionStatics> statics;
+        if (FAILED(activation_factory(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureSession, statics)))
+            return false;
+        boolean supported = false;
+        return SUCCEEDED(statics->IsSupported(&supported)) && supported;
+    }
+
+    std::expected<std::unique_ptr<WgcTextureCapture>, std::string>
+    WgcTextureCapture::start(std::shared_ptr<D3dDevice> d3d, DesktopCaptureKind kind, int64_t source_id) {
+        if (!d3d || !D3d11Converter::supported(*d3d))
+            return std::unexpected("the Direct3D 11 device has no video processor for BGRA to NV12");
+        if (!supported())
+            return std::unexpected("Windows Graphics Capture is unsupported");
+        auto impl = std::make_unique<Impl>();
+        if (auto started = impl->start(std::move(d3d), kind, source_id); !started)
+            return std::unexpected(started.error());
+        return std::unique_ptr<WgcTextureCapture>(new WgcTextureCapture(std::move(impl)));
+    }
+
+    WgcTextureCapture::WgcTextureCapture(std::unique_ptr<Impl> impl)
+        : impl_(std::move(impl)) {}
+
+    WgcTextureCapture::~WgcTextureCapture() = default;
+
+    WgcTextureCapture::Poll WgcTextureCapture::poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
+        return impl_->poll(frame);
+    }
+
+} // namespace driscord::media::detail

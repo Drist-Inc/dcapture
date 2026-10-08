@@ -47,7 +47,7 @@ namespace driscord::media::detail {
         capturer->Start(this);
         ready(true);
         auto deadline = std::chrono::steady_clock::now();
-        while (capture_tick(*capturer, false, max_fps, deadline)) {
+        while (capture_tick([&capturer] { capturer->CaptureFrame(); }, false, max_fps, deadline)) {
         }
     }
 

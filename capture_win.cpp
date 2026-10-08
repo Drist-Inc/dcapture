@@ -1,8 +1,13 @@
 #include "media/video/screen/video_source.hpp"
 
+#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/frame_geometry.hpp"
+#include "media/video/screen/wgc_texture_capture_win.hpp"
+
 #include "modules/desktop_capture/desktop_and_cursor_composer.h"
 #include "modules/desktop_capture/desktop_capture_options.h"
 #include "modules/desktop_capture/desktop_frame.h"
+#include "rtc_base/time_utils.h"
 #include "utils/log.hpp"
 
 #include <dwmapi.h>
@@ -129,24 +134,82 @@ namespace driscord::media::detail {
             callback.fallback = WindowCaptureCallback::Fallback::Available;
         }
 #endif
-        auto capturer =
-            make_capturer(kind, kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method);
-        if (!capturer) {
-            ready(false);
-            report_error("Google WebRTC desktop capturer is unavailable");
-            return;
+        const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
+            auto started =
+                make_capturer(kind, kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method);
+            if (!started || !started->SelectSource(source_id)) {
+                return nullptr;
+            }
+            started->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
+            started->Start(&callback);
+            return started;
+        };
+        const auto device = gpu_device_ ? gpu_device_() : nullptr;
+        std::unique_ptr<WgcTextureCapture> textures;
+        if (choose_capture_route(device != nullptr, WgcTextureCapture::supported(), kind, window_method) ==
+            CaptureRoute::Textures) {
+            auto started = WgcTextureCapture::start(device, kind, source_id);
+            if (started) {
+                textures = std::move(*started);
+                LOG_INFO() << "Screen capture: Windows Graphics Capture into Direct3D 11 textures on " << device->name;
+            } else {
+                LOG_INFO() << "Screen capture: CPU path, " << started.error();
+            }
         }
-        if (!capturer->SelectSource(source_id)) {
-            ready(false);
-            report_error("Google WebRTC desktop source selection failed");
-            return;
+        std::unique_ptr<webrtc::DesktopCapturer> capturer;
+        if (!textures) {
+            capturer = cpu_capturer();
+            if (!capturer) {
+                ready(false);
+                report_error("Google WebRTC desktop capturer or source is unavailable");
+                return;
+            }
         }
-        capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-        capturer->Start(&callback);
         ready(true);
+        bool texture_seen = false;
+        const std::function<void()> texture_probe = [&] {
+            const auto now = CaptureHold::Clock::now();
+            webrtc::scoped_refptr<D3d11FrameBuffer> frame;
+            switch (textures->poll(frame)) {
+                case WgcTextureCapture::Poll::Frame:
+                    texture_seen = true;
+                    if (frame->width() <= 1 && frame->height() <= 1) {
+                        hold_.on_hidden();
+                        return;
+                    }
+                    hold_.on_live(now);
+                    (void) submit_native(frame, webrtc::TimeMicros());
+                    return;
+                case WgcTextureCapture::Poll::NoFrame:
+                    if (!texture_seen) {
+                        hold_.on_unavailable(now);
+                        return;
+                    }
+                    hold_.on_live(now);
+                    repeat_held_frame(webrtc::TimeMicros());
+                    return;
+                case WgcTextureCapture::Poll::Failed:
+                    textures.reset();
+                    return;
+            }
+            LOG_ERROR() << "texture_probe: no result";
+        };
+        const std::function<void()> cpu_probe = [&] { capturer->CaptureFrame(); };
         auto deadline = std::chrono::steady_clock::now();
         do {
-            if (callback.fallback == WindowCaptureCallback::Fallback::Requested) {
+            if (textures && (!gpu_device_ || !gpu_device_())) {
+                LOG_INFO() << "Screen capture: hardware video encoding is off or lost; capturing on the CPU";
+                textures.reset();
+            }
+            if (!textures && !capturer) {
+                LOG_WARNING() << "Screen capture: Direct3D 11 textures failed; capturing on the CPU";
+                capturer = cpu_capturer();
+                if (!capturer) {
+                    OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
+                    break;
+                }
+            }
+            if (capturer && callback.fallback == WindowCaptureCallback::Fallback::Requested) {
                 callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
                 LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
                 capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
@@ -157,7 +220,7 @@ namespace driscord::media::detail {
                 capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
                 capturer->Start(&callback);
             }
-            if (!capture_tick(*capturer,
+            if (!capture_tick(textures ? texture_probe : cpu_probe,
                               kind == DesktopCaptureKind::Window && window_hidden(source_id),
                               max_fps,
                               deadline)) {

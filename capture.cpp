@@ -2,6 +2,7 @@
 
 #include "media/runtime.hpp"
 #include "media/runtime_internal.hpp"
+#include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/screen/video_source.hpp"
 #include "media/video/sinks.hpp"
 
@@ -37,9 +38,14 @@ namespace driscord::media {
                               ScreenCaptureCallbacks callbacks_value)
         : runtime(std::move(runtime_value))
         , callbacks(std::move(callbacks_value))
-        , source(webrtc::make_ref_counted<detail::DesktopVideoSource>(callbacks.on_error,
-                                                                      callbacks.on_ended,
-                                                                      callbacks.on_paused))
+        , source(webrtc::make_ref_counted<detail::DesktopVideoSource>(
+              callbacks.on_error,
+              callbacks.on_ended,
+              callbacks.on_paused,
+              [hardware = runtime->hardware_video]() -> std::shared_ptr<detail::D3dDevice> {
+                  const auto found = hardware ? hardware->device() : std::nullopt;
+                  return found ? found->d3d : nullptr;
+              }))
         , preview_sink(callbacks.on_preview) {}
 
     ScreenCapture::Impl::~Impl() {

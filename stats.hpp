@@ -39,11 +39,17 @@ namespace driscord::media {
                      const Bindings& bindings,
                      const Peers& watched,
                      TimePoint now = std::chrono::steady_clock::now());
+        void consume_published(const SessionStats& stats,
+                               uint64_t session_generation,
+                               const std::string& self,
+                               const Bindings& published,
+                               TimePoint now = std::chrono::steady_clock::now());
 
     private:
         struct Cache {
             ScreenStreamStats stats;
             std::vector<InboundRtpStream> streams;
+            std::vector<OutboundRtpStream> outbound;
             std::optional<TimePoint> sampled_at;
         };
 

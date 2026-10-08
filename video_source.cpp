@@ -5,6 +5,7 @@
 #include "utils/log.hpp"
 
 #include "api/video/i420_buffer.h"
+#include "libyuv/convert_argb.h"
 #include "libyuv/convert_from_argb.h"
 #include "libyuv/scale_argb.h"
 #include "modules/desktop_capture/desktop_frame.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <utility>
@@ -43,12 +45,14 @@ namespace driscord::media::detail {
     DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
                                            EndedCallback on_capture_ended,
                                            PausedCallback on_capture_paused,
+                                           PreviewCallback on_preview,
                                            GpuDeviceProvider gpu_device)
         : VideoSource()
         , on_error_(std::move(on_error))
         , on_capture_ended_(std::move(on_capture_ended))
         , on_capture_paused_(std::move(on_capture_paused))
-        , gpu_device_(std::move(gpu_device)) {}
+        , gpu_device_(std::move(gpu_device))
+        , on_preview_(std::move(on_preview)) {}
 
     DesktopVideoSource::~DesktopVideoSource() { stop_capture(); }
 
@@ -66,13 +70,17 @@ namespace driscord::media::detail {
                                          int width,
                                          int height,
                                          int stride,
-                                         int64_t timestamp_us) {
+                                         int64_t timestamp_us,
+                                         Preview preview) {
         if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max() / 4 || stride < width * 4 ||
             timestamp_us < 0 ||
             static_cast<size_t>(stride) > std::numeric_limits<size_t>::max() / static_cast<size_t>(height) ||
             bgra.size() < static_cast<size_t>(stride) * static_cast<size_t>(height)) {
             return false;
         }
+
+        if (preview == Preview::Include)
+            publish_preview(bgra, width, height, stride, timestamp_us);
 
         std::pair<int, int> limits;
         {
@@ -117,6 +125,34 @@ namespace driscord::media::detail {
         if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
             return false;
         }
+        if (preview_enabled_ && on_preview_) {
+            const auto size =
+                fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+            auto preview = frame->Scale(size.width, size.height);
+            const auto i420 = preview ? preview->ToI420() : nullptr;
+            if (i420) {
+                const int stride = size.width * 4;
+                auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * size.height);
+                if (libyuv::I420ToARGBMatrix(i420->DataY(),
+                                             i420->StrideY(),
+                                             i420->DataU(),
+                                             i420->StrideU(),
+                                             i420->DataV(),
+                                             i420->StrideV(),
+                                             pixels->data(),
+                                             stride,
+                                             &libyuv::kYuvH709Constants,
+                                             size.width,
+                                             size.height) == 0) {
+                    on_preview_(BgraVideoFrameView{.data = pixels->data(),
+                                                   .stride = stride,
+                                                   .width = size.width,
+                                                   .height = size.height,
+                                                   .timestamp_us = timestamp_us,
+                                                   .keep_alive = pixels});
+                }
+            }
+        }
         std::pair<int, int> limits;
         {
             std::scoped_lock lock(mutex_);
@@ -143,6 +179,33 @@ namespace driscord::media::detail {
             held_source_size_ = {frame->width(), frame->height()};
         }
         return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+    }
+
+    void DesktopVideoSource::set_preview_enabled(bool enabled) { preview_enabled_ = enabled; }
+
+    void DesktopVideoSource::publish_preview(std::span<const uint8_t> bgra,
+                                             int width,
+                                             int height,
+                                             int stride,
+                                             int64_t timestamp_us) {
+        if (!preview_enabled_ || !on_preview_ || width <= 0 || height <= 0 ||
+            width > std::numeric_limits<int>::max() / 4 || stride < width * 4 ||
+            bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride)) {
+            return;
+        }
+        const int row_bytes = width * 4;
+        auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * height);
+        for (int row = 0; row < height; ++row) {
+            std::memcpy(pixels->data() + static_cast<size_t>(row) * row_bytes,
+                        bgra.data() + static_cast<size_t>(row) * stride,
+                        row_bytes);
+        }
+        on_preview_(BgraVideoFrameView{.data = pixels->data(),
+                                       .stride = row_bytes,
+                                       .width = width,
+                                       .height = height,
+                                       .timestamp_us = timestamp_us,
+                                       .keep_alive = pixels});
     }
 
     bool DesktopVideoSource::matches_held_source(int width, int height) {
@@ -269,6 +332,7 @@ namespace driscord::media::detail {
         }
 
         stop_capture();
+        max_fps_ = max_fps;
         capture_state_ = CaptureState::Running;
         hold_ = CaptureHold(CaptureHold::Clock::now());
         auto ready = std::make_shared<std::promise<bool>>();
@@ -350,6 +414,8 @@ namespace driscord::media::detail {
         held_source_size_ = {0, 0};
     }
 
+    int DesktopVideoSource::max_fps() const noexcept { return max_fps_.load(); }
+
     bool DesktopVideoSource::capture_failed() const noexcept {
         const auto current = capture_state_.load();
         return current == CaptureState::Failed || current == CaptureState::FailedPaused ||
@@ -400,7 +466,12 @@ namespace driscord::media::detail {
                            frame->size().width(),
                            frame->size().height(),
                            frame->stride(),
-                           webrtc::TimeMicros());
+                           webrtc::TimeMicros(),
+#ifdef _WIN32
+                           Preview::Skip);
+#else
+                           Preview::Include);
+#endif
     }
 
 } // namespace driscord::media::detail

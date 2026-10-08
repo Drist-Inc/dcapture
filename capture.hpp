@@ -63,7 +63,7 @@ namespace driscord::media {
         std::function<void()> on_ended;
         std::function<void(bool paused)> on_paused;
         std::function<void(std::string message)> on_error;
-        std::function<void(DecodedVideoFrameView frame)> on_preview;
+        std::function<void(BgraVideoFrameView frame)> on_preview;
     };
 
     class ScreenCapture final {

@@ -4,15 +4,11 @@
 #include "media/runtime_internal.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/screen/video_source.hpp"
-#include "media/video/sinks.hpp"
 
 #include "api/make_ref_counted.h"
-#include "api/media_stream_interface.h"
 #include "api/scoped_refptr.h"
-#include "api/video_track_source_proxy_factory.h"
 
 #include <memory>
-#include <mutex>
 #include <utility>
 
 namespace driscord::media {
@@ -24,14 +20,9 @@ namespace driscord::media {
         Impl(const Impl&) = delete;
         Impl& operator=(const Impl&) = delete;
 
-        webrtc::scoped_refptr<webrtc::VideoTrackInterface> preview_track_locked();
-
         const std::shared_ptr<WebRtcRuntime::Impl> runtime;
         const ScreenCaptureCallbacks callbacks;
         const webrtc::scoped_refptr<detail::DesktopVideoSource> source;
-        std::mutex mutex;
-        webrtc::scoped_refptr<webrtc::VideoTrackInterface> preview_track;
-        detail::LocalVideoSink preview_sink;
     };
 
     ScreenCapture::Impl::Impl(std::shared_ptr<WebRtcRuntime::Impl> runtime_value,
@@ -42,26 +33,13 @@ namespace driscord::media {
               callbacks.on_error,
               callbacks.on_ended,
               callbacks.on_paused,
+              callbacks.on_preview,
               [hardware = runtime->hardware_video]() -> std::shared_ptr<detail::D3dDevice> {
                   const auto found = hardware ? hardware->device() : std::nullopt;
                   return found ? found->d3d : nullptr;
-              }))
-        , preview_sink(callbacks.on_preview) {}
+              })) {}
 
-    ScreenCapture::Impl::~Impl() {
-        preview_sink.clear();
-        source->stop_capture();
-    }
-
-    webrtc::scoped_refptr<webrtc::VideoTrackInterface> ScreenCapture::Impl::preview_track_locked() {
-        if (!preview_track) {
-            auto proxied = webrtc::CreateVideoTrackSourceProxy(runtime->signaling_thread.get(),
-                                                               runtime->worker_thread.get(),
-                                                               source.get());
-            preview_track = runtime->factory->CreateVideoTrack(proxied, "driscord-screen-preview");
-        }
-        return preview_track;
-    }
+    ScreenCapture::Impl::~Impl() { source->stop_capture(); }
 
     ScreenCapture::ScreenCapture(WebRtcRuntime& runtime, ScreenCaptureCallbacks callbacks)
         : impl_(std::make_shared<Impl>(runtime.impl_, std::move(callbacks))) {}
@@ -91,21 +69,7 @@ namespace driscord::media {
         return impl_->source->submit_bgra(bgra, width, height, stride, timestamp_us);
     }
 
-    void ScreenCapture::set_preview_enabled(bool enabled) {
-        if (!impl_->callbacks.on_preview) {
-            return;
-        }
-        webrtc::scoped_refptr<webrtc::VideoTrackInterface> track;
-        {
-            std::scoped_lock lock(impl_->mutex);
-            track = enabled ? impl_->preview_track_locked() : nullptr;
-        }
-        if (track) {
-            (void) impl_->preview_sink.attach(std::move(track));
-        } else {
-            impl_->preview_sink.clear();
-        }
-    }
+    void ScreenCapture::set_preview_enabled(bool enabled) { impl_->source->set_preview_enabled(enabled); }
 
     bool ScreenCapture::portal_available() { return detail::DesktopVideoSource::portal_available(); }
 

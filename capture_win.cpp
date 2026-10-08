@@ -1,3 +1,4 @@
+#include "media/video/screen/capture_preview.hpp"
 #include "media/video/screen/video_source.hpp"
 
 #include "media/video/gpu/d3d11_device_win.hpp"
@@ -90,13 +91,17 @@ namespace driscord::media::detail {
         }
     }
 
-    std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
-                                                                               WindowCaptureMethod window_method) {
+    std::unique_ptr<webrtc::DesktopCapturer>
+    DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
+                                      WindowCaptureMethod window_method,
+                                      std::function<void(const webrtc::DesktopFrame&)> on_preview) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
-        options.set_prefer_cursor_embedded(true);
+        options.set_prefer_cursor_embedded(false);
         auto capturer = make_raw_capturer(kind, window_method, options);
         if (!capturer)
             return nullptr;
+        if (on_preview)
+            capturer = make_preview_capturer(std::move(capturer), std::move(on_preview));
         return std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
     }
 
@@ -134,9 +139,19 @@ namespace driscord::media::detail {
             callback.fallback = WindowCaptureCallback::Fallback::Available;
         }
 #endif
+        const auto on_preview = [this](const webrtc::DesktopFrame& frame) {
+            if (frame.data() && frame.size().width() > 0 && frame.size().height() > 0 && frame.stride() > 0)
+                publish_preview(
+                    std::span<const uint8_t>(frame.data(), static_cast<size_t>(frame.stride()) * frame.size().height()),
+                    frame.size().width(),
+                    frame.size().height(),
+                    frame.stride(),
+                    webrtc::TimeMicros());
+        };
         const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
-            auto started =
-                make_capturer(kind, kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method);
+            auto started = make_capturer(kind,
+                                         kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method,
+                                         on_preview);
             if (!started || !started->SelectSource(source_id)) {
                 return nullptr;
             }
@@ -212,7 +227,7 @@ namespace driscord::media::detail {
             if (capturer && callback.fallback == WindowCaptureCallback::Fallback::Requested) {
                 callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
                 LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
-                capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
+                capturer = make_capturer(kind, WindowCaptureMethod::Gdi, on_preview);
                 if (!capturer || !capturer->SelectSource(source_id)) {
                     OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
                     break;

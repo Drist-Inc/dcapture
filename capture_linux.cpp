@@ -68,7 +68,9 @@ namespace driscord::media::detail {
     }
 
     std::unique_ptr<webrtc::DesktopCapturer>
-    DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
+    DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
+                                      [[maybe_unused]] WindowCaptureMethod window_method,
+                                      [[maybe_unused]] std::function<void(const webrtc::DesktopFrame&)> on_preview) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:

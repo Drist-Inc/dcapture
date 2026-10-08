@@ -220,6 +220,103 @@ namespace driscord::media {
         request_in_flight_ = false;
     }
 
+    void ScreenStatsTracker::consume_published(const SessionStats& stats,
+                                               uint64_t session_generation,
+                                               const std::string& self,
+                                               const Bindings& published,
+                                               TimePoint now) {
+        if (session_generation != session_generation_ || self.empty())
+            return;
+        if (published.empty()) {
+            cache_by_peer_.erase(self);
+            return;
+        }
+        auto& cache = cache_by_peer_[self];
+        if (stale(cache.sampled_at, now))
+            cache = Cache{};
+        if (cache.sampled_at && now <= *cache.sampled_at)
+            return;
+        const double seconds = cache.sampled_at ? std::chrono::duration<double>(now - *cache.sampled_at).count() : 0.0;
+        ScreenStreamStats measured{.outgoing = true};
+        std::vector<OutboundRtpStream> streams;
+        uint64_t bytes = 0, encoded = 0;
+        double encode_time = 0.0;
+        bool have_encoder = false, hardware = true;
+        std::set<std::string> encoder_names;
+        for (const auto& stream : stats.outbound) {
+            const auto binding = published.find(stream.mid);
+            if (binding == published.end() || binding->second != self)
+                continue;
+            streams.push_back(stream);
+            const auto before = std::ranges::find_if(cache.outbound, [&](const auto& previous) {
+                return previous.mid == stream.mid && previous.rid == stream.rid;
+            });
+            const bool interval_available = seconds > 0 && before != cache.outbound.end();
+            const auto packets = interval_available ? gain(stream, *before, &OutboundRtpStream::packets_sent) : 0;
+            if (interval_available)
+                bytes += gain(stream, *before, &OutboundRtpStream::bytes_sent);
+            const auto* video = stream.video();
+            if (!video) {
+                if (interval_available)
+                    measured.audio.packets_per_second += per_second(packets, seconds);
+                continue;
+            }
+            const auto* previous_video = interval_available ? before->video() : nullptr;
+            if (static_cast<uint64_t>(video->source_width) * video->source_height >=
+                static_cast<uint64_t>(measured.video.source_width) * measured.video.source_height) {
+                measured.video.source_width = video->source_width;
+                measured.video.source_height = video->source_height;
+                measured.video.source_fps = video->source_frames_per_second;
+            }
+            const auto frames = previous_video ? gain(*video, *previous_video, &OutboundVideo::frames_encoded) : 0;
+            const auto sent = previous_video ? gain(*video, *previous_video, &OutboundVideo::frames_sent) : 0;
+            const bool active =
+                video->frames_per_second > 0 || frames || sent || (!cache.sampled_at && video->frames_encoded > 0);
+            if (!active)
+                continue;
+            measured.video.transmitting = measured.video.transmitting || video->frames_per_second > 0 || frames || sent;
+            if (!video->encoder_implementation.empty()) {
+                encoder_names.insert(video->encoder_implementation);
+                have_encoder = true;
+            }
+            hardware = hardware && !video->encoder_implementation.empty() && video->power_efficient_encoder;
+            if (stream.target_bitrate_bps)
+                measured.video.target_kbps += *stream.target_bitrate_bps / 1000.0;
+            if (static_cast<uint64_t>(video->frame_width) * video->frame_height >=
+                static_cast<uint64_t>(measured.video.width) * measured.video.height) {
+                measured.video.width = video->frame_width;
+                measured.video.height = video->frame_height;
+                measured.video.codec = stream.codec;
+                measured.video.fps = video->frames_per_second;
+                measured.video.layer = stream.rid;
+                measured.video.limitation = video->quality_limitation_reason;
+            }
+            if (previous_video) {
+                encoded += frames;
+                encode_time += gain(*video, *previous_video, &OutboundVideo::total_encode_time_seconds);
+                measured.video.packets_per_second += per_second(packets, seconds);
+                measured.video.key_frames_per_second +=
+                    per_second(gain(*video, *previous_video, &OutboundVideo::key_frames_encoded), seconds);
+                measured.video.frames_encoded_per_second =
+                    std::max(measured.video.frames_encoded_per_second, per_second(frames, seconds));
+                measured.video.frames_sent_per_second =
+                    std::max(measured.video.frames_sent_per_second, per_second(sent, seconds));
+            }
+        }
+        for (const auto& name : encoder_names) {
+            if (!measured.video.encoder.empty())
+                measured.video.encoder += "; ";
+            measured.video.encoder += name;
+        }
+        measured.video.encoder_hardware = have_encoder && hardware;
+        measured.video.encode_ms = encoded ? encode_time * 1000.0 / static_cast<double>(encoded) : 0.0;
+        measured.measured_kbps =
+            seconds > 0 ? static_cast<int>(std::lround(static_cast<double>(bytes) * 8.0 / seconds / 1000.0)) : 0;
+        cache.stats = std::move(measured);
+        cache.outbound = std::move(streams);
+        cache.sampled_at = now;
+    }
+
     void ScreenStatsTracker::update_peer(const std::string& peer_id,
                                          const SessionStats& stats,
                                          const Bindings& bindings,

@@ -31,7 +31,7 @@ namespace driscord::media {
                            },
                        .on_error = [](std::string message) { LOG_ERROR() << "Screen capture: " << message; },
                        .on_preview =
-                           [this](DecodedVideoFrameView frame) {
+                           [this](BgraVideoFrameView frame) {
                                if (!callbacks_.on_local_frame) {
                                    return;
                                }
@@ -218,6 +218,7 @@ namespace driscord::media {
             if (!overtaken) {
                 system_audio_ = std::move(system_audio);
                 state_.start(request.share_audio, capture_.paused());
+                selection_ = request.selection;
                 worker_.schedule([this, state = state_.state()] {
                     if (callbacks_.on_changed) {
                         callbacks_.on_changed(state);
@@ -278,6 +279,11 @@ namespace driscord::media {
     bool ScreenSharing::paused() const {
         std::scoped_lock lock(mutex_);
         return state_.paused();
+    }
+
+    std::optional<CaptureSelection> ScreenSharing::selection() const {
+        std::scoped_lock lock(mutex_);
+        return state_.active() ? std::optional{selection_} : std::nullopt;
     }
 
     WindowCaptureMethod ScreenSharing::window_capture_method() const {

@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,7 +37,7 @@ namespace driscord::media {
             std::function<bool()> ready;
             std::function<void(std::span<const int16_t>)> on_system_audio;
             std::function<void()> on_publication_changed;
-            std::function<void(const DecodedVideoFrameView&)> on_local_frame;
+            std::function<void(const BgraVideoFrameView&)> on_local_frame;
             std::function<void()> on_local_frame_removed;
             std::function<void(uint64_t, StartResult)> on_start_finished;
             std::function<void(std::vector<DesktopCaptureTarget>, std::vector<AudioCaptureTarget>)> on_targets_listed;
@@ -61,6 +62,7 @@ namespace driscord::media {
 
         [[nodiscard]] bool active() const;
         [[nodiscard]] bool paused() const;
+        [[nodiscard]] std::optional<CaptureSelection> selection() const;
         [[nodiscard]] WindowCaptureMethod window_capture_method() const;
         void set_window_capture_method(WindowCaptureMethod method);
         [[nodiscard]] int default_fps() const;
@@ -82,6 +84,7 @@ namespace driscord::media {
         mutable std::mutex mutex_;
         StartRequests requests_;
         SharingState state_;
+        CaptureSelection selection_;
         std::unique_ptr<SystemAudioCapture> system_audio_;
         WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
         int default_fps_ = kDefaultScreenFps;

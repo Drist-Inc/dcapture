@@ -18,6 +18,7 @@
 #include <cstring>
 #include <future>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -46,13 +47,18 @@ namespace driscord::media::detail {
                                            EndedCallback on_capture_ended,
                                            PausedCallback on_capture_paused,
                                            PreviewCallback on_preview,
-                                           GpuDeviceProvider gpu_device)
+                                           GpuDeviceProvider gpu_device,
+                                           int injected_max_fps)
         : VideoSource()
         , on_error_(std::move(on_error))
         , on_capture_ended_(std::move(on_capture_ended))
         , on_capture_paused_(std::move(on_capture_paused))
         , gpu_device_(std::move(gpu_device))
-        , on_preview_(std::move(on_preview)) {}
+        , on_preview_(std::move(on_preview))
+        , max_fps_(injected_max_fps) {
+        if (injected_max_fps <= 0 || injected_max_fps > kMaxScreenFps)
+            throw std::invalid_argument("unsupported injected screen frame rate");
+    }
 
     DesktopVideoSource::~DesktopVideoSource() { stop_capture(); }
 

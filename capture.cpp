@@ -14,7 +14,9 @@
 namespace driscord::media {
 
     struct ScreenCapture::Impl final {
-        Impl(std::shared_ptr<WebRtcRuntime::Impl> runtime_value, ScreenCaptureCallbacks callbacks_value);
+        Impl(std::shared_ptr<WebRtcRuntime::Impl> runtime_value,
+             ScreenCaptureCallbacks callbacks_value,
+             int injected_max_fps);
         ~Impl();
 
         Impl(const Impl&) = delete;
@@ -26,7 +28,8 @@ namespace driscord::media {
     };
 
     ScreenCapture::Impl::Impl(std::shared_ptr<WebRtcRuntime::Impl> runtime_value,
-                              ScreenCaptureCallbacks callbacks_value)
+                              ScreenCaptureCallbacks callbacks_value,
+                              int injected_max_fps)
         : runtime(std::move(runtime_value))
         , callbacks(std::move(callbacks_value))
         , source(webrtc::make_ref_counted<detail::DesktopVideoSource>(
@@ -37,12 +40,13 @@ namespace driscord::media {
               [hardware = runtime->hardware_video]() -> std::shared_ptr<detail::D3dDevice> {
                   const auto found = hardware ? hardware->device() : std::nullopt;
                   return found ? found->d3d : nullptr;
-              })) {}
+              },
+              injected_max_fps)) {}
 
     ScreenCapture::Impl::~Impl() { source->stop_capture(); }
 
-    ScreenCapture::ScreenCapture(WebRtcRuntime& runtime, ScreenCaptureCallbacks callbacks)
-        : impl_(std::make_shared<Impl>(runtime.impl_, std::move(callbacks))) {}
+    ScreenCapture::ScreenCapture(WebRtcRuntime& runtime, ScreenCaptureCallbacks callbacks, int injected_max_fps)
+        : impl_(std::make_shared<Impl>(runtime.impl_, std::move(callbacks), injected_max_fps)) {}
 
     ScreenCapture::~ScreenCapture() = default;
 

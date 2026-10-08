@@ -54,7 +54,8 @@ namespace driscord::media::detail {
                            EndedCallback on_capture_ended,
                            PausedCallback on_capture_paused = {},
                            PreviewCallback on_preview = {},
-                           GpuDeviceProvider gpu_device = {});
+                           GpuDeviceProvider gpu_device = {},
+                           int injected_max_fps = kDefaultScreenFps);
         ~DesktopVideoSource() override;
 
         void OnCaptureResult(webrtc::DesktopCapturer::Result result,
@@ -117,7 +118,7 @@ namespace driscord::media::detail {
         std::mutex mutex_;
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
-        std::atomic<int> max_fps_{kDefaultScreenFps};
+        std::atomic<int> max_fps_;
         std::pair<int, int> max_resolution_{0, 0};
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame_;
         std::pair<int, int> held_source_size_{0, 0};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/media_config.hpp"
 #include "media/types.hpp"
 #include <optional>
 #include <string_view>
@@ -68,7 +69,9 @@ namespace driscord::media {
 
     class ScreenCapture final {
     public:
-        ScreenCapture(WebRtcRuntime& runtime, ScreenCaptureCallbacks callbacks);
+        ScreenCapture(WebRtcRuntime& runtime,
+                      ScreenCaptureCallbacks callbacks,
+                      int injected_max_fps = kDefaultScreenFps);
         ~ScreenCapture();
 
         ScreenCapture(const ScreenCapture&) = delete;

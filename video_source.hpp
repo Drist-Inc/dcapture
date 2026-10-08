@@ -46,6 +46,8 @@ namespace driscord::media::detail {
                            PausedCallback on_capture_paused = {});
         ~DesktopVideoSource() override;
 
+        void OnCaptureResult(webrtc::DesktopCapturer::Result result,
+                             std::unique_ptr<webrtc::DesktopFrame> frame) override;
         bool submit_bgra(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
 
         [[nodiscard]] static bool portal_available();
@@ -79,9 +81,8 @@ namespace driscord::media::detail {
                           int max_fps,
                           std::chrono::steady_clock::time_point& deadline);
         void report_error(std::string message) const;
-        void OnCaptureResult(webrtc::DesktopCapturer::Result result,
-                             std::unique_ptr<webrtc::DesktopFrame> frame) override;
         void repeat_held_frame(int64_t timestamp_us);
+        bool matches_held_source(int width, int height);
 
         const ErrorCallback on_error_;
         const EndedCallback on_capture_ended_;
@@ -91,6 +92,7 @@ namespace driscord::media::detail {
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::pair<int, int> max_resolution_{0, 0};
         webrtc::scoped_refptr<webrtc::I420Buffer> held_frame_;
+        std::pair<int, int> held_source_size_{0, 0};
         CaptureHold hold_{CaptureHold::Clock::now()};
     };
 

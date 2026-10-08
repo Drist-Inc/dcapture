@@ -21,6 +21,12 @@ namespace {
     using namespace driscord::media;
     using namespace driscord::media::detail;
 
+#ifdef _WIN32
+    constexpr bool kCaptureReportsDamage = false;
+#else
+    constexpr bool kCaptureReportsDamage = true;
+#endif
+
     struct FrameSize {
         int width = 0;
         int height = 0;
@@ -92,27 +98,7 @@ namespace driscord::media::detail {
         if (!adaptation) {
             return false;
         }
-        std::vector<uint8_t> constrained;
-        if (max_width > 0 && max_height > 0 && (width > max_width || height > max_height)) {
-            constrained.resize(static_cast<size_t>(fitted.width) * static_cast<size_t>(fitted.height) * 4);
-            if (libyuv::ARGBScale(bgra.data(),
-                                  stride,
-                                  width,
-                                  height,
-                                  constrained.data(),
-                                  fitted.width * 4,
-                                  fitted.width,
-                                  fitted.height,
-                                  libyuv::kFilterBilinear) != 0) {
-                return false;
-            }
-            bgra = constrained;
-            width = fitted.width;
-            height = fitted.height;
-            stride = width * 4;
-        }
-
-        auto input = convert_frame(CameraFrameView{
+        auto converted = convert_frame(CameraFrameView{
             .format = CameraPixelFormat::Bgra,
             .width = width,
             .height = height,
@@ -120,14 +106,27 @@ namespace driscord::media::detail {
             .strides = {stride},
             .plane_sizes = {bgra.size()},
         });
-        if (!input) {
+        if (!converted) {
             return false;
+        }
+        auto input = converted;
+        if (fitted.width != width || fitted.height != height) {
+            input = scale_frame(*converted, fitted.width, fitted.height);
+            if (!input) {
+                return false;
+            }
         }
         {
             std::scoped_lock lock(mutex_);
             held_frame_ = input;
+            held_source_size_ = {width, height};
         }
-        return publish_frame(input, *adaptation, timestamp_us);
+        return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+    }
+
+    bool DesktopVideoSource::matches_held_source(int width, int height) {
+        std::scoped_lock lock(mutex_);
+        return held_frame_ && held_source_size_ == std::pair{width, height};
     }
 
     void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us) {
@@ -140,7 +139,7 @@ namespace driscord::media::detail {
             return;
         }
         if (const auto adaptation = adapt_frame(held->width(), held->height(), timestamp_us)) {
-            publish_frame(held, *adaptation, timestamp_us);
+            publish_frame(held, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
         }
     }
 
@@ -327,6 +326,7 @@ namespace driscord::media::detail {
         std::scoped_lock lock(mutex_);
         max_resolution_ = {0, 0};
         held_frame_ = nullptr;
+        held_source_size_ = {0, 0};
     }
 
     bool DesktopVideoSource::capture_failed() const noexcept {
@@ -368,6 +368,11 @@ namespace driscord::media::detail {
             return;
         }
         hold_.on_live(CaptureHold::Clock::now());
+        if (kCaptureReportsDamage && frame->updated_region().is_empty() &&
+            matches_held_source(frame->size().width(), frame->size().height())) {
+            repeat_held_frame(webrtc::TimeMicros());
+            return;
+        }
         (void) submit_bgra(std::span<const uint8_t>(frame->data(),
                                                     static_cast<size_t>(frame->stride()) *
                                                         static_cast<size_t>(frame->size().height())),

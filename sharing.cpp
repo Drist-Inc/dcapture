@@ -74,8 +74,8 @@ namespace driscord::media {
         worker_.schedule([this] { stop(); });
     }
 
-    void ScreenSharing::set_local_preview_enabled(bool enabled) {
-        worker_.schedule([this, enabled] {
+    void ScreenSharing::set_local_preview_enabled(bool enabled, bool full_resolution) {
+        worker_.schedule([this, enabled, full_resolution] {
             {
                 std::scoped_lock lock(mutex_);
                 if (!enabled && !preview_enabled_) {
@@ -83,7 +83,7 @@ namespace driscord::media {
                 }
                 preview_enabled_ = enabled;
             }
-            capture_.set_preview_enabled(enabled);
+            capture_.set_preview_enabled(enabled, full_resolution);
         });
     }
 

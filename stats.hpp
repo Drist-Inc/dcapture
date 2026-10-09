@@ -16,6 +16,9 @@ namespace driscord::media {
     [[nodiscard]] std::string
     screen_stats_log(const SessionStats& current, const SessionStats& previous, double seconds);
 
+    [[nodiscard]] ScreenStreamStats::Video
+    screen_receive_video_stats(const InboundRtpStream& current, const InboundRtpStream* previous, double seconds);
+
     class ScreenStatsTracker final {
     public:
         using TimePoint = std::chrono::steady_clock::time_point;

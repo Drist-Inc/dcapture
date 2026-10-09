@@ -200,7 +200,7 @@ namespace driscord::media::detail {
                 return;
             if (!preview_reader)
                 preview_reader = std::make_unique<D3d11PreviewReader>(device);
-            complete_preview(preview_reader->poll(frame, timestamp_us));
+            complete_preview(preview_reader->poll(frame, timestamp_us, preview_mode_ == PreviewMode::FullResolution));
         };
         const std::function<void()> texture_probe = [&] {
             const auto now = CaptureHold::Clock::now();
@@ -227,7 +227,7 @@ namespace driscord::media::detail {
                     hold_.on_live(now);
                     {
                         const auto timestamp_us = webrtc::TimeMicros();
-                        if (!preview_reader && !preview_failed && preview_enabled_)
+                        if (!preview_reader && !preview_failed && preview_mode_ != PreviewMode::Disabled)
                             queue_preview(*latest_native_frame, timestamp_us);
                         repeat_held_frame(timestamp_us);
                     }
@@ -255,7 +255,7 @@ namespace driscord::media::detail {
                 preview_reader.reset();
                 preview_failed = false;
             }
-            if (!textures || !preview_enabled_ || hidden) {
+            if (!textures || preview_mode_ == PreviewMode::Disabled || hidden) {
                 preview_reader.reset();
                 preview_failed = false;
             } else if (preview_reader) {

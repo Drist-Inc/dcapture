@@ -26,6 +26,14 @@ namespace {
         uint64_t bytes_received = 0;
         uint64_t packets_lost = 0;
         uint64_t frames_decoded = 0;
+        uint64_t frames_received = 0;
+        bool has_video = false;
+        bool decoded_interval_available = false;
+        bool received_interval_available = false;
+        uint64_t timed_frames_decoded = 0;
+        double decode_time_seconds = 0.0;
+        std::optional<uint64_t> nacks;
+        std::optional<uint64_t> plis;
         uint64_t frames_dropped = 0;
         uint64_t key_frames_decoded = 0;
         uint64_t concealed_samples = 0;
@@ -36,6 +44,20 @@ namespace {
             bytes_received += other.bytes_received;
             packets_lost += other.packets_lost;
             frames_decoded += other.frames_decoded;
+            frames_received += other.frames_received;
+            if (other.has_video) {
+                decoded_interval_available =
+                    (!has_video || decoded_interval_available) && other.decoded_interval_available;
+                received_interval_available =
+                    (!has_video || received_interval_available) && other.received_interval_available;
+                has_video = true;
+            }
+            timed_frames_decoded += other.timed_frames_decoded;
+            decode_time_seconds += other.decode_time_seconds;
+            if (other.nacks)
+                nacks = nacks.value_or(0) + *other.nacks;
+            if (other.plis)
+                plis = plis.value_or(0) + *other.plis;
             frames_dropped += other.frames_dropped;
             key_frames_decoded += other.key_frames_decoded;
             concealed_samples += other.concealed_samples;
@@ -58,6 +80,8 @@ namespace {
         gained.packets_received = gain(current, previous, &InboundRtpStream::packets_received);
         gained.bytes_received = gain(current, previous, &InboundRtpStream::bytes_received);
         gained.packets_lost = static_cast<uint64_t>(gain(current, previous, &InboundRtpStream::packets_lost));
+        if (current.nack_count_available && previous.nack_count_available && current.nack_count >= previous.nack_count)
+            gained.nacks = current.nack_count - previous.nack_count;
         const auto emitted = gain(current, previous, &InboundRtpStream::jitter_buffer_emitted_count);
         if (emitted > 0) {
             gained.buffer = JitterBuffer{
@@ -69,10 +93,31 @@ namespace {
         utils::Match(
             current.media,
             [&](const InboundVideo& video) {
+                gained.has_video = true;
                 if (const auto* before = previous.video()) {
                     gained.frames_decoded = gain(video, *before, &InboundVideo::frames_decoded);
+                    gained.decoded_interval_available = video.frames_decoded_available &&
+                                                        before->frames_decoded_available &&
+                                                        video.frames_decoded >= before->frames_decoded &&
+                                                        current.bytes_received >= previous.bytes_received;
+                    gained.received_interval_available = video.frames_received && before->frames_received &&
+                                                         *video.frames_received >= *before->frames_received &&
+                                                         current.bytes_received >= previous.bytes_received;
+                    if (gained.received_interval_available)
+                        gained.frames_received = *video.frames_received - *before->frames_received;
+                    if (gained.decoded_interval_available && video.total_decode_time_seconds &&
+                        before->total_decode_time_seconds && std::isfinite(*video.total_decode_time_seconds) &&
+                        std::isfinite(*before->total_decode_time_seconds) && *before->total_decode_time_seconds >= 0 &&
+                        *video.total_decode_time_seconds >= *before->total_decode_time_seconds) {
+                        gained.timed_frames_decoded = gained.frames_decoded;
+                        gained.decode_time_seconds =
+                            *video.total_decode_time_seconds - *before->total_decode_time_seconds;
+                    }
                     gained.frames_dropped = gain(video, *before, &InboundVideo::frames_dropped);
                     gained.key_frames_decoded = gain(video, *before, &InboundVideo::key_frames_decoded);
+                    if (video.pli_count_available && before->pli_count_available &&
+                        video.pli_count >= before->pli_count)
+                        gained.plis = video.pli_count - before->pli_count;
                 }
             },
             [&](const InboundAudio& audio) {
@@ -96,6 +141,24 @@ namespace {
         };
     }
 
+    void video_interval(ScreenStreamStats::Video& result, const Gained& gained, double seconds) {
+        result.packets_per_second = per_second(gained.packets_received, seconds);
+        result.packets_lost_per_second = per_second(gained.packets_lost, seconds);
+        if (gained.decoded_interval_available)
+            result.frames_decoded_per_second = per_second(gained.frames_decoded, seconds);
+        if (gained.received_interval_available)
+            result.frames_received_per_second = per_second(gained.frames_received, seconds);
+        if (gained.nacks)
+            result.nacks_per_second = per_second(*gained.nacks, seconds);
+        if (gained.plis)
+            result.plis_per_second = per_second(*gained.plis, seconds);
+        result.frames_dropped_per_second = per_second(gained.frames_dropped, seconds);
+        result.key_frames_per_second = per_second(gained.key_frames_decoded, seconds);
+        result.delays = delays(gained.buffer);
+        if (gained.timed_frames_decoded)
+            result.decode_ms = gained.decode_time_seconds * 1000.0 / gained.timed_frames_decoded;
+    }
+
     bool stale(const std::optional<TimePoint>& sampled_at, TimePoint now) {
         return sampled_at && now - *sampled_at > ScreenStatsTracker::kStaleAfter;
     }
@@ -117,6 +180,24 @@ namespace {
 } // namespace
 
 namespace driscord::media {
+
+    ScreenStreamStats::Video
+    screen_receive_video_stats(const InboundRtpStream& current, const InboundRtpStream* previous, double seconds) {
+        const auto* video = current.video();
+        if (!video)
+            return {};
+        ScreenStreamStats::Video result;
+        result.decoder = video->decoder_implementation;
+        result.decoder_hardware = video->power_efficient_decoder;
+        result.codec = current.codec;
+        result.width = video->frame_width;
+        result.height = video->frame_height;
+        result.fps = video->frames_per_second;
+        if (previous && previous->video() && previous->mid == current.mid && previous->id == current.id &&
+            seconds > 0 && std::isfinite(seconds))
+            video_interval(result, interval(current, *previous), seconds);
+        return result;
+    }
 
     std::string screen_stats_log(const SessionStats& current, const SessionStats& previous, double seconds) {
         std::ostringstream log;
@@ -338,7 +419,9 @@ namespace driscord::media {
                 continue;
             }
             streams.push_back(inbound);
-            const auto previous = std::ranges::find(cache.streams, inbound.mid, &InboundRtpStream::mid);
+            const auto previous = std::ranges::find_if(cache.streams, [&](const auto& before) {
+                return before.mid == inbound.mid && before.id == inbound.id;
+            });
             if (previous == cache.streams.end()) {
                 continue;
             }
@@ -354,22 +437,28 @@ namespace driscord::media {
             return;
         }
 
-        std::string decoder;
-        bool decoder_hardware = false;
+        const InboundRtpStream* picture = nullptr;
         for (const auto& stream : streams) {
             const auto* decoded = stream.video();
-            if (decoded && !decoded->decoder_implementation.empty()) {
-                decoder = decoded->decoder_implementation;
-                decoder_hardware = decoded->power_efficient_decoder;
-                break;
+            if (!decoded)
+                continue;
+            const bool active = decoded->frames_per_second > 0;
+            const bool selected_active = picture && picture->video()->frames_per_second > 0;
+            if (!picture || (active && !selected_active) ||
+                (active == selected_active &&
+                 static_cast<uint64_t>(decoded->frame_width) * decoded->frame_height >=
+                     static_cast<uint64_t>(picture->video()->frame_width) * picture->video()->frame_height)) {
+                picture = &stream;
             }
         }
+        ScreenStreamStats::Video metadata;
+        if (picture)
+            metadata = screen_receive_video_stats(*picture, nullptr, 0);
         const auto previous_at = std::exchange(cache.sampled_at, now);
         cache.streams = std::move(streams);
         if (!previous_at) {
             cache.stats = ScreenStreamStats{};
-            cache.stats.video.decoder = std::move(decoder);
-            cache.stats.video.decoder_hardware = decoder_hardware;
+            cache.stats.video = std::move(metadata);
             return;
         }
 
@@ -377,17 +466,7 @@ namespace driscord::media {
         ScreenStreamStats measured{
             .measured_kbps = static_cast<int>(
                 std::llround(per_second(video.bytes_received + audio.bytes_received, seconds) * 8.0 / 1000.0)),
-            .video =
-                {
-                    .packets_per_second = per_second(video.packets_received, seconds),
-                    .packets_lost_per_second = per_second(video.packets_lost, seconds),
-                    .frames_decoded_per_second = per_second(video.frames_decoded, seconds),
-                    .frames_dropped_per_second = per_second(video.frames_dropped, seconds),
-                    .key_frames_per_second = per_second(video.key_frames_decoded, seconds),
-                    .decoder = std::move(decoder),
-                    .decoder_hardware = decoder_hardware,
-                    .delays = delays(video.buffer),
-                },
+            .video = std::move(metadata),
             .audio =
                 {
                     .packets_per_second = per_second(audio.packets_received, seconds),
@@ -397,6 +476,7 @@ namespace driscord::media {
                 },
             .history = std::move(cache.stats.history),
         };
+        video_interval(measured.video, video, seconds);
         measured.history.push_back({.video = measured.video.delays, .audio = measured.audio.delays});
         if (measured.history.size() > ScreenStreamStats::kHistory) {
             measured.history.erase(measured.history.begin(),

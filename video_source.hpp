@@ -69,7 +69,7 @@ namespace driscord::media::detail {
                          int stride,
                          int64_t timestamp_us,
                          Preview preview = Preview::Include);
-        void set_preview_enabled(bool enabled);
+        void set_preview_enabled(bool enabled, bool full_resolution = false);
 
         [[nodiscard]] static bool portal_available();
         [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
@@ -90,6 +90,13 @@ namespace driscord::media::detail {
         std::optional<bool> needs_denoising() const override;
 
     private:
+        enum class PreviewMode
+        {
+            Disabled,
+            Bounded,
+            FullResolution,
+        };
+
         static std::unique_ptr<webrtc::DesktopCapturer>
         make_capturer(DesktopCaptureKind kind,
                       WindowCaptureMethod window_method = WindowCaptureMethod::Gdi,
@@ -116,7 +123,7 @@ namespace driscord::media::detail {
         const PausedCallback on_capture_paused_;
         const GpuDeviceProvider gpu_device_;
         const PreviewCallback on_preview_;
-        std::atomic<bool> preview_enabled_{false};
+        std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
         std::atomic<uint64_t> preview_refresh_generation_{0};
         std::optional<int64_t> last_preview_timestamp_us_;
         std::mutex mutex_;

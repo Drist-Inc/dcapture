@@ -73,7 +73,9 @@ namespace driscord::media {
         return impl_->source->submit_bgra(bgra, width, height, stride, timestamp_us);
     }
 
-    void ScreenCapture::set_preview_enabled(bool enabled) { impl_->source->set_preview_enabled(enabled); }
+    void ScreenCapture::set_preview_enabled(bool enabled, bool full_resolution) {
+        impl_->source->set_preview_enabled(enabled, full_resolution);
+    }
 
     bool ScreenCapture::portal_available() { return detail::DesktopVideoSource::portal_available(); }
 

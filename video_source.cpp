@@ -134,7 +134,9 @@ namespace driscord::media::detail {
         }
         if (preview == Preview::Include && preview_due(timestamp_us)) {
             const auto size =
-                fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+                preview_mode_ == PreviewMode::FullResolution
+                    ? FrameSize{frame->width(), frame->height()}
+                    : fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
             auto scaled = frame->Scale(size.width, size.height);
             const auto i420 = scaled ? scaled->ToI420() : nullptr;
             if (i420) {
@@ -188,14 +190,15 @@ namespace driscord::media::detail {
         return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
     }
 
-    void DesktopVideoSource::set_preview_enabled(bool enabled) {
-        preview_enabled_ = enabled;
+    void DesktopVideoSource::set_preview_enabled(bool enabled, bool full_resolution) {
+        preview_mode_ =
+            enabled ? (full_resolution ? PreviewMode::FullResolution : PreviewMode::Bounded) : PreviewMode::Disabled;
         if (enabled)
             ++preview_refresh_generation_;
     }
 
     bool DesktopVideoSource::preview_due(int64_t timestamp_us) {
-        if (!preview_enabled_ || !on_preview_ || timestamp_us < 0)
+        if (preview_mode_ == PreviewMode::Disabled || !on_preview_ || timestamp_us < 0)
             return false;
         if (last_preview_timestamp_us_ && timestamp_us - *last_preview_timestamp_us_ < 1'000'000 / kLocalPreviewMaxFps)
             return false;
@@ -212,7 +215,9 @@ namespace driscord::media::detail {
             bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride) || !preview_due(timestamp_us)) {
             return;
         }
-        const auto size = fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+        const auto size = preview_mode_ == PreviewMode::FullResolution
+                              ? FrameSize{width, height}
+                              : fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
         const int row_bytes = size.width * 4;
         auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * size.height);
         if (size.width != width || size.height != height) {
@@ -242,7 +247,7 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::publish_preview(BgraVideoFrameView frame) {
-        if (preview_enabled_ && on_preview_)
+        if (preview_mode_ != PreviewMode::Disabled && on_preview_)
             on_preview_(std::move(frame));
     }
 

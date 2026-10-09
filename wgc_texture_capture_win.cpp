@@ -140,6 +140,9 @@ namespace driscord::media::detail {
         status = frame_pool->CreateCaptureSession(item.Get(), &session);
         if (FAILED(status))
             return std::unexpected(describe("CreateCaptureSession", status));
+        ComPtr<WGC::IGraphicsCaptureSession2> cursor_session;
+        if (SUCCEEDED(session.As(&cursor_session)))
+            cursor_session->put_IsCursorCaptureEnabled(true);
         ComPtr<WGC::IGraphicsCaptureSession3> session3;
         if (SUCCEEDED(session.As(&session3)))
             session3->put_IsBorderRequired(false);

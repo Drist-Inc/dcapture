@@ -132,7 +132,7 @@ namespace driscord::media::detail {
         if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
             return false;
         }
-        if (preview == Preview::Include && preview_enabled_ && on_preview_) {
+        if (preview == Preview::Include && preview_due(timestamp_us)) {
             const auto size =
                 fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
             auto scaled = frame->Scale(size.width, size.height);
@@ -151,12 +151,12 @@ namespace driscord::media::detail {
                                              &libyuv::kYuvH709Constants,
                                              size.width,
                                              size.height) == 0) {
-                    on_preview_(BgraVideoFrameView{.data = pixels->data(),
-                                                   .stride = stride,
-                                                   .width = size.width,
-                                                   .height = size.height,
-                                                   .timestamp_us = timestamp_us,
-                                                   .keep_alive = pixels});
+                    publish_preview(BgraVideoFrameView{.data = pixels->data(),
+                                                       .stride = stride,
+                                                       .width = size.width,
+                                                       .height = size.height,
+                                                       .timestamp_us = timestamp_us,
+                                                       .keep_alive = pixels});
                 }
             }
         }
@@ -188,31 +188,62 @@ namespace driscord::media::detail {
         return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
     }
 
-    void DesktopVideoSource::set_preview_enabled(bool enabled) { preview_enabled_ = enabled; }
+    void DesktopVideoSource::set_preview_enabled(bool enabled) {
+        preview_enabled_ = enabled;
+        if (enabled)
+            ++preview_refresh_generation_;
+    }
+
+    bool DesktopVideoSource::preview_due(int64_t timestamp_us) {
+        if (!preview_enabled_ || !on_preview_ || timestamp_us < 0)
+            return false;
+        if (last_preview_timestamp_us_ && timestamp_us - *last_preview_timestamp_us_ < 1'000'000 / kLocalPreviewMaxFps)
+            return false;
+        last_preview_timestamp_us_ = timestamp_us;
+        return true;
+    }
 
     void DesktopVideoSource::publish_preview(std::span<const uint8_t> bgra,
                                              int width,
                                              int height,
                                              int stride,
                                              int64_t timestamp_us) {
-        if (!preview_enabled_ || !on_preview_ || width <= 0 || height <= 0 ||
-            width > std::numeric_limits<int>::max() / 4 || stride < width * 4 ||
-            bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride)) {
+        if (width <= 1 || height <= 1 || width > std::numeric_limits<int>::max() / 4 || stride < width * 4 ||
+            bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride) || !preview_due(timestamp_us)) {
             return;
         }
-        const int row_bytes = width * 4;
-        auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * height);
-        for (int row = 0; row < height; ++row) {
-            std::memcpy(pixels->data() + static_cast<size_t>(row) * row_bytes,
-                        bgra.data() + static_cast<size_t>(row) * stride,
-                        row_bytes);
+        const auto size = fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+        const int row_bytes = size.width * 4;
+        auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * size.height);
+        if (size.width != width || size.height != height) {
+            if (libyuv::ARGBScale(bgra.data(),
+                                  stride,
+                                  width,
+                                  height,
+                                  pixels->data(),
+                                  row_bytes,
+                                  size.width,
+                                  size.height,
+                                  libyuv::kFilterBilinear) != 0)
+                return;
+        } else {
+            for (int row = 0; row < height; ++row) {
+                std::memcpy(pixels->data() + static_cast<size_t>(row) * row_bytes,
+                            bgra.data() + static_cast<size_t>(row) * stride,
+                            row_bytes);
+            }
         }
-        on_preview_(BgraVideoFrameView{.data = pixels->data(),
-                                       .stride = row_bytes,
-                                       .width = width,
-                                       .height = height,
-                                       .timestamp_us = timestamp_us,
-                                       .keep_alive = pixels});
+        publish_preview(BgraVideoFrameView{.data = pixels->data(),
+                                           .stride = row_bytes,
+                                           .width = size.width,
+                                           .height = size.height,
+                                           .timestamp_us = timestamp_us,
+                                           .keep_alive = pixels});
+    }
+
+    void DesktopVideoSource::publish_preview(BgraVideoFrameView frame) {
+        if (preview_enabled_ && on_preview_)
+            on_preview_(std::move(frame));
     }
 
     bool DesktopVideoSource::matches_held_source(int width, int height) {
@@ -419,6 +450,7 @@ namespace driscord::media::detail {
         max_resolution_ = {0, 0};
         held_frame_ = nullptr;
         held_source_size_ = {0, 0};
+        last_preview_timestamp_us_.reset();
     }
 
     int DesktopVideoSource::max_fps() const noexcept { return max_fps_.load(); }

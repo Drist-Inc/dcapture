@@ -107,7 +107,9 @@ namespace driscord::media::detail {
         void report_error(std::string message) const;
         void repeat_held_frame(int64_t timestamp_us);
         bool matches_held_source(int width, int height);
+        bool preview_due(int64_t timestamp_us);
         void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
+        void publish_preview(BgraVideoFrameView frame);
 
         const ErrorCallback on_error_;
         const EndedCallback on_capture_ended_;
@@ -115,6 +117,8 @@ namespace driscord::media::detail {
         const GpuDeviceProvider gpu_device_;
         const PreviewCallback on_preview_;
         std::atomic<bool> preview_enabled_{false};
+        std::atomic<uint64_t> preview_refresh_generation_{0};
+        std::optional<int64_t> last_preview_timestamp_us_;
         std::mutex mutex_;
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};

@@ -78,7 +78,7 @@ namespace driscord::media {
         worker_.schedule([this, enabled] {
             {
                 std::scoped_lock lock(mutex_);
-                if (preview_enabled_ == enabled) {
+                if (!enabled && !preview_enabled_) {
                     return;
                 }
                 preview_enabled_ = enabled;

@@ -2,6 +2,7 @@
 
 #include "media/media_config.hpp"
 #include <chrono>
+#include <optional>
 
 namespace driscord::media {
 
@@ -33,6 +34,19 @@ namespace driscord::media {
         Clock::time_point last_probe_{};
         Clock::time_point last_repeat_{};
         bool paused_ = false;
+    };
+
+    class CaptureHeartbeat {
+    public:
+        using Clock = CaptureHold::Clock;
+
+        void on_frame(Clock::time_point now);
+        [[nodiscard]] bool should_repeat(Clock::time_point now,
+                                         Clock::duration next_capture = Clock::duration::zero(),
+                                         bool refresh_requested = false) const;
+
+    private:
+        std::optional<Clock::time_point> last_frame_;
     };
 
 } // namespace driscord::media

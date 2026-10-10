@@ -63,6 +63,8 @@ namespace driscord::media::detail {
         bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
                            int64_t timestamp_us,
                            Preview preview = Preview::Include);
+        void repeat_idle_frame(int64_t timestamp_us,
+                               const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native = {});
         bool submit_bgra(std::span<const uint8_t> bgra,
                          int width,
                          int height,
@@ -88,6 +90,7 @@ namespace driscord::media::detail {
 
         bool is_screencast() const override;
         std::optional<bool> needs_denoising() const override;
+        void RequestRefreshFrame() override;
 
     private:
         enum class PreviewMode
@@ -112,7 +115,10 @@ namespace driscord::media::detail {
                           int max_fps,
                           std::chrono::steady_clock::time_point& deadline);
         void report_error(std::string message) const;
-        void repeat_held_frame(int64_t timestamp_us);
+        bool repeat_held_frame(int64_t timestamp_us);
+        bool publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                  const Adaptation& adaptation,
+                                  int64_t timestamp_us);
         bool matches_held_source(int width, int height);
         bool preview_due(int64_t timestamp_us);
         void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
@@ -134,6 +140,8 @@ namespace driscord::media::detail {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame_;
         std::pair<int, int> held_source_size_{0, 0};
         CaptureHold hold_{CaptureHold::Clock::now()};
+        CaptureHeartbeat heartbeat_;
+        std::atomic<bool> refresh_requested_{false};
     };
 
 } // namespace driscord::media::detail

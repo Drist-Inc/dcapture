@@ -66,6 +66,11 @@ namespace driscord::media::detail {
 
     std::optional<bool> DesktopVideoSource::needs_denoising() const { return false; }
 
+    void DesktopVideoSource::RequestRefreshFrame() {
+        // Publish only from the capture thread, never from WebRTC's requesting thread.
+        refresh_requested_.store(true, std::memory_order_relaxed);
+    }
+
     void DesktopVideoSource::report_error(std::string message) const {
         if (on_error_) {
             on_error_(std::move(message));
@@ -123,7 +128,7 @@ namespace driscord::media::detail {
             held_frame_ = input;
             held_source_size_ = {width, height};
         }
-        return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+        return publish_screen_frame(input, *adaptation, timestamp_us);
     }
 
     bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -187,7 +192,7 @@ namespace driscord::media::detail {
             held_frame_ = input;
             held_source_size_ = {frame->width(), frame->height()};
         }
-        return publish_frame(input, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+        return publish_screen_frame(input, *adaptation, timestamp_us);
     }
 
     void DesktopVideoSource::set_preview_enabled(bool enabled, bool full_resolution) {
@@ -256,18 +261,51 @@ namespace driscord::media::detail {
         return held_frame_ && held_source_size_ == std::pair{width, height};
     }
 
-    void DesktopVideoSource::repeat_held_frame(int64_t timestamp_us) {
+    bool DesktopVideoSource::publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                                  const Adaptation& adaptation,
+                                                  int64_t timestamp_us) {
+        const bool refresh = refresh_requested_.exchange(false, std::memory_order_relaxed);
+        if (!publish_frame(frame, adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra))) {
+            if (refresh)
+                refresh_requested_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        std::scoped_lock lock(mutex_);
+        heartbeat_.on_frame(CaptureHeartbeat::Clock::now());
+        return true;
+    }
+
+    bool DesktopVideoSource::repeat_held_frame(int64_t timestamp_us) {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held;
         {
             std::scoped_lock lock(mutex_);
             held = held_frame_;
         }
         if (!held) {
-            return;
+            return false;
         }
         if (const auto adaptation = adapt_frame(held->width(), held->height(), timestamp_us)) {
-            publish_frame(held, *adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra));
+            return publish_screen_frame(held, *adaptation, timestamp_us);
         }
+        return false;
+    }
+
+    void DesktopVideoSource::repeat_idle_frame(int64_t timestamp_us,
+                                               const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native) {
+        {
+            std::scoped_lock lock(mutex_);
+            if ((!latest_native && !held_frame_) ||
+                !heartbeat_.should_repeat(CaptureHeartbeat::Clock::now(),
+                                          std::chrono::microseconds(1'000'000 / max_fps_.load()),
+                                          refresh_requested_.load(std::memory_order_relaxed)))
+                return;
+        }
+        // Adaptation can reject the newest WGC frame while every sender layer is off.
+        // Retry that capture when it becomes due, even if no frame was accepted before.
+        if (latest_native)
+            (void) submit_native(latest_native, timestamp_us, Preview::Skip);
+        else
+            (void) repeat_held_frame(timestamp_us);
     }
 
     std::vector<DesktopCaptureSource> DesktopVideoSource::sources(DesktopCaptureKind kind) {
@@ -378,11 +416,13 @@ namespace driscord::media::detail {
         max_fps_ = max_fps;
         capture_state_ = CaptureState::Running;
         hold_ = CaptureHold(CaptureHold::Clock::now());
+        refresh_requested_.store(false, std::memory_order_relaxed);
         auto ready = std::make_shared<std::promise<bool>>();
         auto ready_result = ready->get_future();
         {
             std::scoped_lock lock(mutex_);
             max_resolution_ = {max_width, max_height};
+            heartbeat_ = CaptureHeartbeat{};
             capture_thread_ = std::thread([this, kind, native_id = *native_id, max_fps, window_method, ready]() {
                 bool ready_signaled = false;
                 auto signal_ready = [&ready, &ready_signaled](bool value) {
@@ -422,8 +462,10 @@ namespace driscord::media::detail {
         } else if (hold_.should_probe(now)) {
             probe();
         }
-        if (hold_.should_repeat(now)) {
-            repeat_held_frame(webrtc::TimeMicros());
+        const bool refreshed =
+            refresh_requested_.load(std::memory_order_relaxed) && repeat_held_frame(webrtc::TimeMicros());
+        if (hold_.should_repeat(now) && !refreshed) {
+            (void) repeat_held_frame(webrtc::TimeMicros());
         }
         const bool paused = hold_.paused();
         auto previous = paused ? CaptureState::Running : CaptureState::Paused;
@@ -456,6 +498,8 @@ namespace driscord::media::detail {
         held_frame_ = nullptr;
         held_source_size_ = {0, 0};
         last_preview_timestamp_us_.reset();
+        heartbeat_ = CaptureHeartbeat{};
+        refresh_requested_.store(false, std::memory_order_relaxed);
     }
 
     int DesktopVideoSource::max_fps() const noexcept { return max_fps_.load(); }
@@ -501,7 +545,7 @@ namespace driscord::media::detail {
         hold_.on_live(CaptureHold::Clock::now());
         if (kCaptureReportsDamage && frame->updated_region().is_empty() &&
             matches_held_source(frame->size().width(), frame->size().height())) {
-            repeat_held_frame(webrtc::TimeMicros());
+            repeat_idle_frame(webrtc::TimeMicros());
             return;
         }
         (void) submit_bgra(std::span<const uint8_t>(frame->data(),

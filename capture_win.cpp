@@ -229,7 +229,7 @@ namespace driscord::media::detail {
                         const auto timestamp_us = webrtc::TimeMicros();
                         if (!preview_reader && !preview_failed && preview_mode_ != PreviewMode::Disabled)
                             queue_preview(*latest_native_frame, timestamp_us);
-                        repeat_held_frame(timestamp_us);
+                        repeat_idle_frame(timestamp_us, latest_native_frame);
                     }
                     return;
                 case WgcTextureCapture::Poll::Failed:

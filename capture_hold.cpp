@@ -1,5 +1,7 @@
 #include "media/video/screen/capture_hold.hpp"
 
+#include <algorithm>
+
 namespace driscord::media {
 
     CaptureHold::CaptureHold(Clock::time_point start)
@@ -30,6 +32,18 @@ namespace driscord::media {
         }
         last = now;
         return true;
+    }
+
+    void CaptureHeartbeat::on_frame(Clock::time_point now) { last_frame_ = now; }
+
+    bool
+    CaptureHeartbeat::should_repeat(Clock::time_point now, Clock::duration next_capture, bool refresh_requested) const {
+        if (refresh_requested || !last_frame_)
+            return true;
+        // Send on the last capture tick before the heartbeat deadline.
+        const auto lookahead =
+            std::clamp(next_capture, Clock::duration::zero(), Clock::duration(kCaptureIdleRepeatEvery));
+        return now + lookahead >= *last_frame_ + kCaptureIdleRepeatEvery;
     }
 
 } // namespace driscord::media

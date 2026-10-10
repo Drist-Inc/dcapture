@@ -144,7 +144,8 @@ namespace driscord::media::detail {
         std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
         std::atomic<uint64_t> preview_refresh_generation_{0};
         std::optional<int64_t> last_preview_timestamp_us_;
-        std::optional<int64_t> remote_preview_deadline_us_;
+        std::optional<int64_t> preview_deadline_us_;
+        int preview_deadline_fps_ = 0;
         std::mutex mutex_;
         LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;
         bool remote_preview_enabled_ = false;

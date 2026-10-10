@@ -262,21 +262,16 @@ namespace driscord::media::detail {
         if (fps <= 0)
             return false;
         const auto interval_us = 1'000'000 / fps;
-        if (mode == PreviewMode::Remote) {
-            if (!remote_preview_deadline_us_)
-                remote_preview_deadline_us_ =
-                    last_preview_timestamp_us_ ? *last_preview_timestamp_us_ + interval_us : timestamp_us;
-            constexpr auto tolerance_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
-            if (timestamp_us < *remote_preview_deadline_us_ - tolerance_us)
-                return false;
-            const auto missed = std::max<int64_t>(0, (timestamp_us - *remote_preview_deadline_us_) / interval_us);
-            *remote_preview_deadline_us_ += (missed + 1) * interval_us;
-        } else {
-            remote_preview_deadline_us_.reset();
-            if (last_preview_timestamp_us_ && timestamp_us - *last_preview_timestamp_us_ < interval_us)
-                return false;
-        }
+        if (!preview_deadline_us_ || preview_deadline_fps_ != fps)
+            preview_deadline_us_ =
+                last_preview_timestamp_us_ ? *last_preview_timestamp_us_ + interval_us : timestamp_us;
+        preview_deadline_fps_ = fps;
+        constexpr auto tolerance_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
+        if (timestamp_us < *preview_deadline_us_ - tolerance_us)
+            return false;
+        const auto missed = std::max<int64_t>(0, (timestamp_us - *preview_deadline_us_) / interval_us);
+        *preview_deadline_us_ += (missed + 1) * interval_us;
         last_preview_timestamp_us_ = timestamp_us;
         return true;
     }
@@ -574,6 +569,8 @@ namespace driscord::media::detail {
         held_frame_ = nullptr;
         held_source_size_ = {0, 0};
         last_preview_timestamp_us_.reset();
+        preview_deadline_us_.reset();
+        preview_deadline_fps_ = 0;
         heartbeat_ = CaptureHeartbeat{};
         refresh_requested_.store(false, std::memory_order_relaxed);
     }

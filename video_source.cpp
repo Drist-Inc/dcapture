@@ -138,11 +138,8 @@ namespace driscord::media::detail {
             return false;
         }
         if (preview == Preview::Include && preview_due(timestamp_us)) {
-            const auto size =
-                preview_mode_ == PreviewMode::FullResolution
-                    ? FrameSize{frame->width(), frame->height()}
-                    : fit_within(frame->width(), frame->height(), kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
-            auto scaled = frame->Scale(size.width, size.height);
+            const auto size = preview_size(frame->width(), frame->height());
+            auto scaled = size.width > 0 && size.height > 0 ? frame->Scale(size.width, size.height) : nullptr;
             const auto i420 = scaled ? scaled->ToI420() : nullptr;
             if (i420) {
                 const int stride = size.width * 4;
@@ -196,17 +193,90 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::set_preview_enabled(bool enabled, bool full_resolution) {
-        preview_mode_ =
-            enabled ? (full_resolution ? PreviewMode::FullResolution : PreviewMode::Bounded) : PreviewMode::Disabled;
+        std::scoped_lock lock(mutex_);
+        local_preview_mode_ = enabled ? (full_resolution ? LocalPreviewMode::FullResolution : LocalPreviewMode::Bounded)
+                                      : LocalPreviewMode::Disabled;
+        update_preview_mode();
         if (enabled)
             ++preview_refresh_generation_;
     }
 
+    void DesktopVideoSource::set_remote_preview_enabled(bool enabled) {
+        std::scoped_lock lock(mutex_);
+        if (remote_preview_enabled_ == enabled)
+            return;
+        remote_preview_enabled_ = enabled;
+        update_preview_mode();
+    }
+
+    void DesktopVideoSource::update_preview_mode() {
+        const auto next = [this] {
+            switch (local_preview_mode_) {
+                case LocalPreviewMode::Disabled:
+                    return remote_preview_enabled_ ? PreviewMode::Remote : PreviewMode::Disabled;
+                case LocalPreviewMode::Bounded:
+                    return PreviewMode::Bounded;
+                case LocalPreviewMode::FullResolution:
+                    return PreviewMode::FullResolution;
+            }
+            LOG_ERROR() << "update_preview_mode: invalid local preview mode " << static_cast<int>(local_preview_mode_);
+            return PreviewMode::Disabled;
+        }();
+        if (preview_mode_.exchange(next) != next)
+            ++preview_refresh_generation_;
+    }
+
+    FrameSize DesktopVideoSource::preview_size(int width, int height) const {
+        const auto mode = preview_mode_.load();
+        switch (mode) {
+            case PreviewMode::Remote:
+                return fit_within(width, height, kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
+            case PreviewMode::Bounded:
+                return fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+            case PreviewMode::FullResolution:
+                return {width, height};
+            case PreviewMode::Disabled:
+                return {};
+        }
+        LOG_ERROR() << "preview_size: invalid preview mode " << static_cast<int>(mode);
+        return {};
+    }
+
     bool DesktopVideoSource::preview_due(int64_t timestamp_us) {
-        if (preview_mode_ == PreviewMode::Disabled || !on_preview_ || timestamp_us < 0)
+        const auto mode = preview_mode_.load();
+        if (mode == PreviewMode::Disabled || !on_preview_ || timestamp_us < 0)
             return false;
-        if (last_preview_timestamp_us_ && timestamp_us - *last_preview_timestamp_us_ < 1'000'000 / kLocalPreviewMaxFps)
+        const auto fps = [mode] {
+            switch (mode) {
+                case PreviewMode::Remote:
+                    return kRemotePreviewMaxFps;
+                case PreviewMode::Bounded:
+                case PreviewMode::FullResolution:
+                    return kLocalPreviewMaxFps;
+                case PreviewMode::Disabled:
+                    return 0;
+            }
+            LOG_ERROR() << "preview_due: invalid preview mode " << static_cast<int>(mode);
+            return 0;
+        }();
+        if (fps <= 0)
             return false;
+        const auto interval_us = 1'000'000 / fps;
+        if (mode == PreviewMode::Remote) {
+            if (!remote_preview_deadline_us_)
+                remote_preview_deadline_us_ =
+                    last_preview_timestamp_us_ ? *last_preview_timestamp_us_ + interval_us : timestamp_us;
+            constexpr auto tolerance_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
+            if (timestamp_us < *remote_preview_deadline_us_ - tolerance_us)
+                return false;
+            const auto missed = std::max<int64_t>(0, (timestamp_us - *remote_preview_deadline_us_) / interval_us);
+            *remote_preview_deadline_us_ += (missed + 1) * interval_us;
+        } else {
+            remote_preview_deadline_us_.reset();
+            if (last_preview_timestamp_us_ && timestamp_us - *last_preview_timestamp_us_ < interval_us)
+                return false;
+        }
         last_preview_timestamp_us_ = timestamp_us;
         return true;
     }
@@ -220,9 +290,9 @@ namespace driscord::media::detail {
             bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride) || !preview_due(timestamp_us)) {
             return;
         }
-        const auto size = preview_mode_ == PreviewMode::FullResolution
-                              ? FrameSize{width, height}
-                              : fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
+        const auto size = preview_size(width, height);
+        if (size.width <= 0 || size.height <= 0)
+            return;
         const int row_bytes = size.width * 4;
         auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * size.height);
         if (size.width != width || size.height != height) {
@@ -252,8 +322,14 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::publish_preview(BgraVideoFrameView frame) {
-        if (preview_mode_ != PreviewMode::Disabled && on_preview_)
-            on_preview_(std::move(frame));
+        const auto mode = preview_mode_.load();
+        if (mode == PreviewMode::Disabled || !on_preview_)
+            return;
+        // Discard a pending local readback after the local view has closed.
+        if (mode == PreviewMode::Remote &&
+            (frame.width > kRemotePreviewMaxWidth || frame.height > kRemotePreviewMaxHeight))
+            return;
+        on_preview_(std::move(frame));
     }
 
     bool DesktopVideoSource::matches_held_source(int width, int height) {

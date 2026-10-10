@@ -200,7 +200,21 @@ namespace driscord::media::detail {
                 return;
             if (!preview_reader)
                 preview_reader = std::make_unique<D3d11PreviewReader>(device);
-            complete_preview(preview_reader->poll(frame, timestamp_us, preview_mode_ == PreviewMode::FullResolution));
+            switch (preview_mode_.load()) {
+                case PreviewMode::Remote:
+                    complete_preview(preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::Remote));
+                    return;
+                case PreviewMode::Bounded:
+                    complete_preview(preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::Bounded));
+                    return;
+                case PreviewMode::FullResolution:
+                    complete_preview(
+                        preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::FullResolution));
+                    return;
+                case PreviewMode::Disabled:
+                    return;
+            }
+            LOG_ERROR() << "queue_preview: invalid preview mode " << static_cast<int>(preview_mode_.load());
         };
         const std::function<void()> texture_probe = [&] {
             const auto now = CaptureHold::Clock::now();

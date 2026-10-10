@@ -37,7 +37,7 @@ namespace driscord::media {
                                }
                                {
                                    std::scoped_lock lock(mutex_);
-                                   if (!state_.active() || !preview_enabled_) {
+                                   if (!state_.active() || (!preview_enabled_ && !remote_preview_enabled_)) {
                                        return;
                                    }
                                }
@@ -87,8 +87,30 @@ namespace driscord::media {
         });
     }
 
+    void ScreenSharing::set_remote_preview_enabled(bool enabled) {
+        worker_.schedule([this, enabled] {
+            {
+                std::scoped_lock lock(mutex_);
+                if (remote_preview_enabled_ == enabled)
+                    return;
+                remote_preview_enabled_ = enabled;
+            }
+            capture_.set_remote_preview_enabled(enabled);
+        });
+    }
+
     void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height) {
-        worker_.schedule([this, thumbnail_width, thumbnail_height] {
+        std::scoped_lock lock(mutex_);
+        worker_.schedule([this,
+                          thumbnail_width,
+                          thumbnail_height,
+                          generation = ++targets_generation_,
+                          asked_after = requests_.latest()] {
+            {
+                std::scoped_lock lock(mutex_);
+                if (targets_generation_ != generation)
+                    return;
+            }
             std::vector<DesktopCaptureTarget> video;
             const auto list = [&video](DesktopCaptureKind kind) {
                 for (auto& source : ScreenCapture::sources(kind)) {
@@ -113,45 +135,52 @@ namespace driscord::media {
                     }
                 }
             }
-            std::scoped_lock lock(mutex_);
-            worker_.schedule([this, video = std::move(video), audio = std::move(audio)]() mutable {
-                if (callbacks_.on_targets_listed) {
-                    callbacks_.on_targets_listed(std::move(video), std::move(audio));
-                }
-            });
+            {
+                std::scoped_lock lock(mutex_);
+                if (targets_generation_ != generation)
+                    return;
+            }
+            if (callbacks_.on_targets_listed)
+                callbacks_.on_targets_listed(std::move(video), std::move(audio));
             for (const auto& selection : pictured) {
-                worker_.schedule(
-                    [this, selection, thumbnail_width, thumbnail_height, asked_after = requests_.latest()] {
-                        answer_thumbnail(selection, thumbnail_width, thumbnail_height, asked_after);
-                    });
+                worker_.schedule([this, selection, thumbnail_width, thumbnail_height, asked_after, generation] {
+                    answer_thumbnail(selection, thumbnail_width, thumbnail_height, asked_after, generation);
+                });
             }
         });
     }
 
     void ScreenSharing::request_thumbnail(CaptureSelection selection, int max_width, int max_height) {
         std::scoped_lock lock(mutex_);
-        worker_.schedule([this, selection, max_width, max_height, asked_after = requests_.latest()] {
-            answer_thumbnail(selection, max_width, max_height, asked_after);
+        worker_.schedule([this,
+                          selection,
+                          max_width,
+                          max_height,
+                          asked_after = requests_.latest(),
+                          generation = targets_generation_] {
+            answer_thumbnail(selection, max_width, max_height, asked_after, generation);
         });
     }
 
-    void
-    ScreenSharing::answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after) {
-        bool overtaken = false;
+    void ScreenSharing::answer_thumbnail(CaptureSelection selection,
+                                         int max_width,
+                                         int max_height,
+                                         uint64_t asked_after,
+                                         uint64_t generation) {
         {
             std::scoped_lock lock(mutex_);
-            overtaken = requests_.latest() != asked_after;
+            if (requests_.latest() != asked_after || targets_generation_ != generation)
+                return;
         }
-        DesktopCaptureThumbnail thumbnail;
-        if (!overtaken) {
-            thumbnail = ScreenCapture::thumbnail(selection.kind, selection.id, max_width, max_height);
+        auto thumbnail = ScreenCapture::thumbnail(selection.kind, selection.id, max_width, max_height);
+        {
+            std::scoped_lock lock(mutex_);
+            if (requests_.latest() != asked_after || targets_generation_ != generation)
+                return;
         }
-        std::scoped_lock lock(mutex_);
-        worker_.schedule([this, selection, thumbnail = std::move(thumbnail)]() mutable {
-            if (callbacks_.on_thumbnail) {
-                callbacks_.on_thumbnail(selection, std::move(thumbnail));
-            }
-        });
+        // Deliver before the next capture, which may be slow or unavailable.
+        if (callbacks_.on_thumbnail)
+            callbacks_.on_thumbnail(selection, std::move(thumbnail));
     }
 
     void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing) {
@@ -269,6 +298,11 @@ namespace driscord::media {
         if (callbacks_.on_local_frame_removed) {
             callbacks_.on_local_frame_removed();
         }
+    }
+
+    bool ScreenSharing::local_preview_enabled() const {
+        std::scoped_lock lock(mutex_);
+        return preview_enabled_;
     }
 
     bool ScreenSharing::active() const {

@@ -57,11 +57,13 @@ namespace driscord::media {
         uint64_t request_start(SharingRequest request);
         void request_stop();
         void set_local_preview_enabled(bool enabled, bool full_resolution = false);
+        void set_remote_preview_enabled(bool enabled);
         void refresh_targets(int thumbnail_width = 0, int thumbnail_height = 0);
         void request_thumbnail(CaptureSelection selection, int max_width, int max_height);
 
         [[nodiscard]] bool active() const;
         [[nodiscard]] bool paused() const;
+        [[nodiscard]] bool local_preview_enabled() const;
         [[nodiscard]] std::optional<CaptureSelection> selection() const;
         [[nodiscard]] WindowCaptureMethod window_capture_method() const;
         void set_window_capture_method(WindowCaptureMethod method);
@@ -76,19 +78,25 @@ namespace driscord::media {
         [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request);
         void stop();
         void stop_after_capture_ended();
-        void answer_thumbnail(CaptureSelection selection, int max_width, int max_height, uint64_t asked_after);
+        void answer_thumbnail(CaptureSelection selection,
+                              int max_width,
+                              int max_height,
+                              uint64_t asked_after,
+                              uint64_t generation);
         void submit_system_audio(const float* samples, size_t frames, size_t channels);
 
         const Callbacks callbacks_;
 
         mutable std::mutex mutex_;
         StartRequests requests_;
+        uint64_t targets_generation_ = 0;
         SharingState state_;
         CaptureSelection selection_;
         std::unique_ptr<SystemAudioCapture> system_audio_;
         WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
         int default_fps_ = kDefaultScreenFps;
         bool preview_enabled_ = false;
+        bool remote_preview_enabled_ = false;
         SystemAudioFramer framer_;
         utils::DelayedWorker worker_;
         ScreenCapture capture_;

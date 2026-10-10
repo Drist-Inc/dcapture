@@ -24,6 +24,7 @@
 namespace driscord::media::detail {
 
     struct D3dDevice;
+    struct FrameSize;
 
     class DesktopVideoSource
         : public VideoSource
@@ -72,6 +73,7 @@ namespace driscord::media::detail {
                          int64_t timestamp_us,
                          Preview preview = Preview::Include);
         void set_preview_enabled(bool enabled, bool full_resolution = false);
+        void set_remote_preview_enabled(bool enabled);
 
         [[nodiscard]] static bool portal_available();
         [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
@@ -93,9 +95,17 @@ namespace driscord::media::detail {
         void RequestRefreshFrame() override;
 
     private:
+        enum class LocalPreviewMode
+        {
+            Disabled,
+            Bounded,
+            FullResolution,
+        };
+
         enum class PreviewMode
         {
             Disabled,
+            Remote,
             Bounded,
             FullResolution,
         };
@@ -121,6 +131,8 @@ namespace driscord::media::detail {
                                   int64_t timestamp_us);
         bool matches_held_source(int width, int height);
         bool preview_due(int64_t timestamp_us);
+        FrameSize preview_size(int width, int height) const;
+        void update_preview_mode();
         void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
         void publish_preview(BgraVideoFrameView frame);
 
@@ -132,7 +144,10 @@ namespace driscord::media::detail {
         std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
         std::atomic<uint64_t> preview_refresh_generation_{0};
         std::optional<int64_t> last_preview_timestamp_us_;
+        std::optional<int64_t> remote_preview_deadline_us_;
         std::mutex mutex_;
+        LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;
+        bool remote_preview_enabled_ = false;
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::atomic<int> max_fps_;

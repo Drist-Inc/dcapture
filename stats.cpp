@@ -323,14 +323,14 @@ namespace driscord::media {
         uint64_t bytes = 0, encoded = 0;
         double encode_time = 0.0;
         bool have_encoder = false, hardware = true;
-        std::set<std::string> encoder_names;
+        std::set<std::string> codec_names, encoder_names;
         for (const auto& stream : stats.outbound) {
             const auto binding = published.find(stream.mid);
             if (binding == published.end() || binding->second != self)
                 continue;
             streams.push_back(stream);
             const auto before = std::ranges::find_if(cache.outbound, [&](const auto& previous) {
-                return previous.mid == stream.mid && previous.rid == stream.rid;
+                return previous.mid == stream.mid && previous.rid == stream.rid && previous.id == stream.id;
             });
             const bool interval_available = seconds > 0 && before != cache.outbound.end();
             const auto packets = interval_available ? gain(stream, *before, &OutboundRtpStream::packets_sent) : 0;
@@ -355,6 +355,8 @@ namespace driscord::media {
                 video->frames_per_second > 0 || frames || sent || (!cache.sampled_at && video->frames_encoded > 0);
             if (!active)
                 continue;
+            if (!stream.codec.empty())
+                codec_names.insert(stream.codec);
             measured.video.transmitting = measured.video.transmitting || video->frames_per_second > 0 || frames || sent;
             if (!video->encoder_implementation.empty()) {
                 encoder_names.insert(video->encoder_implementation);
@@ -367,7 +369,6 @@ namespace driscord::media {
                 static_cast<uint64_t>(measured.video.width) * measured.video.height) {
                 measured.video.width = video->frame_width;
                 measured.video.height = video->frame_height;
-                measured.video.codec = stream.codec;
                 measured.video.fps = video->frames_per_second;
                 measured.video.layer = stream.rid;
                 measured.video.limitation = video->quality_limitation_reason;
@@ -383,6 +384,11 @@ namespace driscord::media {
                 measured.video.frames_sent_per_second =
                     std::max(measured.video.frames_sent_per_second, per_second(sent, seconds));
             }
+        }
+        for (const auto& name : codec_names) {
+            if (!measured.video.codec.empty())
+                measured.video.codec += "; ";
+            measured.video.codec += name;
         }
         for (const auto& name : encoder_names) {
             if (!measured.video.encoder.empty())

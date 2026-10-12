@@ -146,6 +146,18 @@ namespace driscord::media::detail {
         ComPtr<WGC::IGraphicsCaptureSession3> session3;
         if (SUCCEEDED(session.As(&session3)))
             session3->put_IsBorderRequired(false);
+        // Windows 11 24H2+ defaults to 60 Hz. Let the capture loop pace fresh
+        // frames; a nonzero interval also avoids older builds' zero-interval bug.
+        ComPtr<WGC::IGraphicsCaptureSession5> session5;
+        if (SUCCEEDED(session.As(&session5))) {
+            ABI::Windows::Foundation::TimeSpan interval{};
+            interval.Duration = std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>>(
+                                    kWgcMinUpdateInterval)
+                                    .count();
+            const HRESULT configured = session5->put_MinUpdateInterval(interval);
+            if (FAILED(configured))
+                LOG_WARNING() << "WGC textures: " << describe("MinUpdateInterval", configured);
+        }
         auto flag = closed;
         auto handler = Microsoft::WRL::Callback<
             ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>>(

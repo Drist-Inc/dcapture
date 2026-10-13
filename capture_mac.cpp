@@ -4,12 +4,21 @@
 #include "modules/desktop_capture/desktop_frame.h"
 #include "utils/log.hpp"
 
+#include <CoreFoundation/CoreFoundation.h>
+
 namespace driscord::media::detail {
 
     bool DesktopVideoSource::portal_available() { return false; }
 
     void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
-        std::this_thread::sleep_until(deadline);
+        // CGDisplayStream delivers IOSurface and damage updates on the capture thread's run loop.
+        for (auto now = std::chrono::steady_clock::now(); now < deadline; now = std::chrono::steady_clock::now()) {
+            const auto remaining = std::chrono::duration<double>(deadline - now).count();
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining, false) == kCFRunLoopRunFinished) {
+                std::this_thread::sleep_until(deadline);
+                return;
+            }
+        }
     }
 
     std::unique_ptr<webrtc::DesktopCapturer>
@@ -34,7 +43,22 @@ namespace driscord::media::detail {
                                          int max_fps,
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
-        auto capturer = make_capturer(kind, window_method);
+        auto capturer = [kind, window_method] {
+            switch (kind) {
+                case DesktopCaptureKind::Screen: {
+                    // SCK uses the listed display ID but cannot enumerate sources or capture a synchronous thumbnail.
+                    auto options = webrtc::DesktopCaptureOptions::CreateDefault();
+                    options.set_allow_sck_capturer(true);
+                    options.set_allow_iosurface(true);
+                    return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+                }
+                case DesktopCaptureKind::Window:
+                case DesktopCaptureKind::Portal:
+                    return make_capturer(kind, window_method);
+            }
+            LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
+            return std::unique_ptr<webrtc::DesktopCapturer>{};
+        }();
         if (!capturer) {
             ready(false);
             report_error("Google WebRTC desktop capturer is unavailable");

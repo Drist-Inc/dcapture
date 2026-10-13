@@ -5,8 +5,21 @@
 #include "utils/log.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 
 namespace driscord::media::detail {
+
+    namespace {
+        void request_screen_capture_access() {
+            static const bool allowed = [] {
+                const bool granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
+                if (!granted)
+                    LOG_WARNING() << "Desktop capture: macOS has not allowed screen recording for Driscord";
+                return granted;
+            }();
+            (void) allowed;
+        }
+    } // namespace
 
     bool DesktopVideoSource::portal_available() { return false; }
 
@@ -25,6 +38,7 @@ namespace driscord::media::detail {
     DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
                                       [[maybe_unused]] WindowCaptureMethod window_method,
                                       [[maybe_unused]] std::function<void(const webrtc::DesktopFrame&)> on_preview) {
+        request_screen_capture_access();
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:
@@ -43,6 +57,7 @@ namespace driscord::media::detail {
                                          int max_fps,
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
+        request_screen_capture_access();
         auto capturer = [kind, window_method] {
             switch (kind) {
                 case DesktopCaptureKind::Screen: {

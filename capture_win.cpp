@@ -98,6 +98,9 @@ namespace driscord::media::detail {
                                       std::function<void(const webrtc::DesktopFrame&)> on_preview) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         options.set_prefer_cursor_embedded(false);
+#if defined(RTC_ENABLE_WIN_WGC)
+        options.set_allow_wgc_zero_hertz(true);
+#endif
         auto capturer = make_raw_capturer(kind, window_method, options);
         if (!capturer)
             return nullptr;
@@ -229,7 +232,7 @@ namespace driscord::media::detail {
                     hold_.on_live(now);
                     {
                         const auto timestamp_us = webrtc::TimeMicros();
-                        (void) submit_native(frame, timestamp_us, Preview::Skip);
+                        (void) submit_native(frame, timestamp_us);
                         queue_preview(*frame, timestamp_us);
                     }
                     return;

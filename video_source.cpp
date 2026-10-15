@@ -25,12 +25,6 @@ namespace {
     using namespace driscord::media;
     using namespace driscord::media::detail;
 
-#ifdef _WIN32
-    constexpr bool kCaptureReportsDamage = false;
-#else
-    constexpr bool kCaptureReportsDamage = true;
-#endif
-
     std::optional<webrtc::DesktopCapturer::SourceId> to_native_source_id(int64_t source_id) {
         const auto native_id = static_cast<webrtc::DesktopCapturer::SourceId>(source_id);
         if (static_cast<int64_t>(native_id) != source_id) {
@@ -105,23 +99,36 @@ namespace driscord::media::detail {
         if (!adaptation) {
             return false;
         }
-        auto converted = convert_frame(CameraFrameView{
-            .format = CameraPixelFormat::Bgra,
-            .width = width,
-            .height = height,
-            .planes = {bgra.data()},
-            .strides = {stride},
-            .plane_sizes = {bgra.size()},
-        });
-        if (!converted) {
-            return false;
-        }
-        auto input = converted;
-        if (fitted.width != width || fitted.height != height) {
-            input = scale_frame(*converted, fitted.width, fitted.height);
-            if (!input) {
+        const bool scaled = fitted.width != width || fitted.height != height;
+        const uint8_t* source = bgra.data();
+        int source_stride = stride;
+        if (scaled) {
+            const size_t scaled_stride = static_cast<size_t>(fitted.width) * 4;
+            scaled_bgra_.resize(scaled_stride * static_cast<size_t>(fitted.height));
+            if (libyuv::ARGBScale(bgra.data(),
+                                  stride,
+                                  width,
+                                  height,
+                                  scaled_bgra_.data(),
+                                  static_cast<int>(scaled_stride),
+                                  fitted.width,
+                                  fitted.height,
+                                  libyuv::kFilterBox) != 0) {
                 return false;
             }
+            source = scaled_bgra_.data();
+            source_stride = static_cast<int>(scaled_stride);
+        }
+        auto input = convert_frame(CameraFrameView{
+            .format = CameraPixelFormat::Bgra,
+            .width = fitted.width,
+            .height = fitted.height,
+            .planes = {source},
+            .strides = {source_stride},
+            .plane_sizes = {static_cast<size_t>(source_stride) * static_cast<size_t>(fitted.height)},
+        });
+        if (!input) {
+            return false;
         }
         {
             std::scoped_lock lock(mutex_);
@@ -132,37 +139,9 @@ namespace driscord::media::detail {
     }
 
     bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
-                                           int64_t timestamp_us,
-                                           Preview preview) {
+                                           int64_t timestamp_us) {
         if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
             return false;
-        }
-        if (preview == Preview::Include && preview_due(timestamp_us)) {
-            const auto size = preview_size(frame->width(), frame->height());
-            auto scaled = size.width > 0 && size.height > 0 ? frame->Scale(size.width, size.height) : nullptr;
-            const auto i420 = scaled ? scaled->ToI420() : nullptr;
-            if (i420) {
-                const int stride = size.width * 4;
-                auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * size.height);
-                if (libyuv::I420ToARGBMatrix(i420->DataY(),
-                                             i420->StrideY(),
-                                             i420->DataU(),
-                                             i420->StrideU(),
-                                             i420->DataV(),
-                                             i420->StrideV(),
-                                             pixels->data(),
-                                             stride,
-                                             &libyuv::kYuvH709Constants,
-                                             size.width,
-                                             size.height) == 0) {
-                    publish_preview(BgraVideoFrameView{.data = pixels->data(),
-                                                       .stride = stride,
-                                                       .width = size.width,
-                                                       .height = size.height,
-                                                       .timestamp_us = timestamp_us,
-                                                       .keep_alive = pixels});
-                }
-            }
         }
         std::pair<int, int> limits;
         {
@@ -289,7 +268,7 @@ namespace driscord::media::detail {
         if (size.width <= 0 || size.height <= 0)
             return;
         const int row_bytes = size.width * 4;
-        auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(row_bytes) * size.height);
+        auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
         if (size.width != width || size.height != height) {
             if (libyuv::ARGBScale(bgra.data(),
                                   stride,
@@ -314,6 +293,20 @@ namespace driscord::media::detail {
                                            .height = size.height,
                                            .timestamp_us = timestamp_us,
                                            .keep_alive = pixels});
+    }
+
+    DesktopVideoSource::PreviewPixels DesktopVideoSource::acquire_preview_pixels(size_t size) {
+        for (auto& slot : preview_pool_) {
+            if (slot && slot.use_count() == 1 && slot->size() == size)
+                return slot;
+        }
+        for (auto& slot : preview_pool_) {
+            if (!slot || slot.use_count() == 1) {
+                slot = std::make_shared<std::vector<uint8_t>>(size);
+                return slot;
+            }
+        }
+        return std::make_shared<std::vector<uint8_t>>(size);
     }
 
     void DesktopVideoSource::publish_preview(BgraVideoFrameView frame) {
@@ -374,7 +367,7 @@ namespace driscord::media::detail {
         // Adaptation can reject the newest WGC frame while every sender layer is off.
         // Retry that capture when it becomes due, even if no frame was accepted before.
         if (latest_native)
-            (void) submit_native(latest_native, timestamp_us, Preview::Skip);
+            (void) submit_native(latest_native, timestamp_us);
         else
             (void) repeat_held_frame(timestamp_us);
     }
@@ -616,8 +609,7 @@ namespace driscord::media::detail {
             return;
         }
         hold_.on_live(CaptureHold::Clock::now());
-        if (kCaptureReportsDamage && frame->updated_region().is_empty() &&
-            matches_held_source(frame->size().width(), frame->size().height())) {
+        if (frame->updated_region().is_empty() && matches_held_source(frame->size().width(), frame->size().height())) {
             repeat_idle_frame(webrtc::TimeMicros());
             return;
         }

@@ -74,6 +74,7 @@ namespace driscord::media::detail {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:
+                options.set_use_update_notifications(true);
                 return webrtc::DesktopCapturer::CreateScreenCapturer(options);
             case DesktopCaptureKind::Window:
                 return webrtc::DesktopCapturer::CreateWindowCapturer(options);

@@ -8,6 +8,7 @@
 #include "media/video/video_source.hpp"
 #include "modules/desktop_capture/desktop_capturer.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -61,9 +62,7 @@ namespace driscord::media::detail {
 
         void OnCaptureResult(webrtc::DesktopCapturer::Result result,
                              std::unique_ptr<webrtc::DesktopFrame> frame) override;
-        bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
-                           int64_t timestamp_us,
-                           Preview preview = Preview::Include);
+        bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us);
         void repeat_idle_frame(int64_t timestamp_us,
                                const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native = {});
         bool submit_bgra(std::span<const uint8_t> bgra,
@@ -136,6 +135,9 @@ namespace driscord::media::detail {
         void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
         void publish_preview(BgraVideoFrameView frame);
 
+        using PreviewPixels = std::shared_ptr<std::vector<uint8_t>>;
+        PreviewPixels acquire_preview_pixels(size_t size);
+
         const ErrorCallback on_error_;
         const EndedCallback on_capture_ended_;
         const PausedCallback on_capture_paused_;
@@ -147,6 +149,8 @@ namespace driscord::media::detail {
         std::optional<int64_t> preview_deadline_us_;
         int preview_deadline_fps_ = 0;
         std::mutex mutex_;
+        std::vector<uint8_t> scaled_bgra_;
+        std::array<PreviewPixels, 3> preview_pool_;
         LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;
         bool remote_preview_enabled_ = false;
         std::thread capture_thread_;

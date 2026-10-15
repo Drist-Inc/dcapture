@@ -35,7 +35,6 @@ namespace driscord::media {
     public:
         struct Callbacks {
             std::function<bool()> ready;
-            std::function<void(std::span<const int16_t>)> on_system_audio;
             std::function<void(const BgraVideoFrameView&)> on_local_frame;
             std::function<void()> on_local_frame_removed;
             std::function<void(uint64_t, StartResult)> on_start_finished;
@@ -82,8 +81,8 @@ namespace driscord::media {
                               int max_height,
                               uint64_t asked_after,
                               uint64_t generation);
-        void submit_system_audio(const float* samples, size_t frames, size_t channels);
 
+        WebRtcRuntime& runtime_;
         const Callbacks callbacks_;
 
         mutable std::mutex mutex_;
@@ -96,7 +95,6 @@ namespace driscord::media {
         int default_fps_ = kDefaultScreenFps;
         bool preview_enabled_ = false;
         bool remote_preview_enabled_ = false;
-        SystemAudioFramer framer_;
         utils::DelayedWorker worker_;
         ScreenCapture capture_;
     };

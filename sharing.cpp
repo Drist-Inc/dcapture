@@ -9,7 +9,8 @@
 namespace driscord::media {
 
     ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks)
-        : callbacks_(std::move(callbacks))
+        : runtime_(runtime)
+        , callbacks_(std::move(callbacks))
         , capture_(runtime,
                    ScreenCaptureCallbacks{
                        .on_ended = [this] { worker_.schedule([this] { stop_after_capture_ended(); }); },
@@ -232,10 +233,9 @@ namespace driscord::media {
         std::unique_ptr<SystemAudioCapture> system_audio;
         if (request.share_audio) {
             system_audio = SystemAudioCapture::create();
-            if (!system_audio || !system_audio->start(request.audio_target,
-                                                      [this](const float* samples, size_t frames, size_t channels) {
-                                                          submit_system_audio(samples, frames, channels);
-                                                      })) {
+            if (!system_audio || !system_audio->start(request.audio_target, [this](std::span<const int16_t> frame) {
+                    runtime_.submit_system_audio_10ms(frame);
+                })) {
                 capture_.stop();
                 return StartResult::Failed;
             }
@@ -260,7 +260,6 @@ namespace driscord::media {
             if (system_audio) {
                 system_audio->stop();
             }
-            framer_.reset();
             return StartResult::Overtaken;
         }
         return StartResult::Started;
@@ -285,7 +284,6 @@ namespace driscord::media {
         if (system_audio) {
             system_audio->stop();
         }
-        framer_.reset();
         if (was_sharing && callbacks_.on_local_frame_removed) {
             callbacks_.on_local_frame_removed();
         }
@@ -348,14 +346,6 @@ namespace driscord::media {
         }
         LOG_WARNING() << "Desktop capture ended; stopping the screen share";
         stop();
-    }
-
-    void ScreenSharing::submit_system_audio(const float* samples, size_t frames, size_t channels) {
-        framer_.push(samples, frames, channels, [this](std::span<const int16_t> frame) {
-            if (callbacks_.on_system_audio) {
-                callbacks_.on_system_audio(frame);
-            }
-        });
     }
 
     const ScreenCapture& ScreenSharing::capture() const { return capture_; }

@@ -36,7 +36,6 @@ namespace driscord::media {
         struct Callbacks {
             std::function<bool()> ready;
             std::function<void(std::span<const int16_t>)> on_system_audio;
-            std::function<void()> on_publication_changed;
             std::function<void(const BgraVideoFrameView&)> on_local_frame;
             std::function<void()> on_local_frame_removed;
             std::function<void(uint64_t, StartResult)> on_start_finished;

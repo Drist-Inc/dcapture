@@ -11,7 +11,6 @@
 #include <vector>
 
 namespace {
-    // Tap owned preview pixels before the outgoing frame is converted to YUV.
     class PreviewCapturer final
         : public webrtc::DesktopCapturer
         , private webrtc::DesktopCapturer::Callback {
@@ -57,6 +56,12 @@ namespace {
 } // namespace
 
 namespace driscord::media::detail {
+    bool preview_frame_valid(const BgraVideoFrameView& frame) {
+        return frame.data && frame.keep_alive && frame.width > 0 && frame.height > 0 &&
+               frame.width <= kRemotePreviewMaxWidth && frame.height <= kRemotePreviewMaxHeight &&
+               frame.stride >= frame.width * 4;
+    }
+
     std::optional<BgraVideoFrameView> stream_thumbnail(const BgraVideoFrameView& frame) {
         if (!frame.data || frame.width <= 0 || frame.height <= 0 || frame.width > std::numeric_limits<int>::max() / 4 ||
             frame.stride < frame.width * 4)

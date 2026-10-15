@@ -263,9 +263,6 @@ namespace driscord::media {
             framer_.reset();
             return StartResult::Overtaken;
         }
-        if (callbacks_.on_publication_changed) {
-            callbacks_.on_publication_changed();
-        }
         return StartResult::Started;
     }
 
@@ -289,13 +286,7 @@ namespace driscord::media {
             system_audio->stop();
         }
         framer_.reset();
-        if (!was_sharing) {
-            return;
-        }
-        if (callbacks_.on_publication_changed) {
-            callbacks_.on_publication_changed();
-        }
-        if (callbacks_.on_local_frame_removed) {
+        if (was_sharing && callbacks_.on_local_frame_removed) {
             callbacks_.on_local_frame_removed();
         }
     }

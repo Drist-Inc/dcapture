@@ -32,7 +32,7 @@ namespace driscord::media {
                            },
                        .on_error = [](std::string message) { LOG_ERROR() << "Screen capture: " << message; },
                        .on_preview =
-                           [this](BgraVideoFrameView frame) {
+                           [this](VideoFrameView frame) {
                                if (!callbacks_.on_local_frame) {
                                    return;
                                }

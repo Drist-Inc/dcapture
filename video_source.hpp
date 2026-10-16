@@ -1,5 +1,6 @@
 #pragma once
 
+#include "media/video/gpu/frame_geometry.hpp"
 #include "media/video/screen/capture.hpp"
 #include "media/video/screen/capture_hold.hpp"
 
@@ -24,8 +25,7 @@
 
 namespace driscord::media::detail {
 
-    struct D3dDevice;
-    struct FrameSize;
+    struct HardwareDevice;
 
     class DesktopVideoSource
         : public VideoSource
@@ -44,8 +44,9 @@ namespace driscord::media::detail {
         using ErrorCallback = std::function<void(std::string)>;
         using EndedCallback = std::function<void()>;
         using PausedCallback = std::function<void(bool paused)>;
-        using GpuDeviceProvider = std::function<std::shared_ptr<D3dDevice>()>;
-        using PreviewCallback = std::function<void(BgraVideoFrameView frame)>;
+        using GpuDeviceProvider = std::function<std::optional<HardwareDevice>()>;
+        using AdapterProvider = std::function<int64_t()>;
+        using PreviewCallback = std::function<void(VideoFrameView frame)>;
         enum class Preview
         {
             Include,
@@ -57,6 +58,7 @@ namespace driscord::media::detail {
                            PausedCallback on_capture_paused = {},
                            PreviewCallback on_preview = {},
                            GpuDeviceProvider gpu_device = {},
+                           AdapterProvider render_adapter = {},
                            int injected_max_fps = kDefaultScreenFps);
         ~DesktopVideoSource() override;
 
@@ -101,14 +103,6 @@ namespace driscord::media::detail {
             FullResolution,
         };
 
-        enum class PreviewMode
-        {
-            Disabled,
-            Remote,
-            Bounded,
-            FullResolution,
-        };
-
         static std::unique_ptr<webrtc::DesktopCapturer>
         make_capturer(DesktopCaptureKind kind,
                       WindowCaptureMethod window_method = WindowCaptureMethod::Gdi,
@@ -133,7 +127,7 @@ namespace driscord::media::detail {
         FrameSize preview_size(int width, int height) const;
         void update_preview_mode();
         void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
-        void publish_preview(BgraVideoFrameView frame);
+        void publish_preview(VideoFrameView frame);
 
         using PreviewPixels = std::shared_ptr<std::vector<uint8_t>>;
         PreviewPixels acquire_preview_pixels(size_t size);
@@ -142,6 +136,7 @@ namespace driscord::media::detail {
         const EndedCallback on_capture_ended_;
         const PausedCallback on_capture_paused_;
         const GpuDeviceProvider gpu_device_;
+        const AdapterProvider render_adapter_;
         const PreviewCallback on_preview_;
         std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
         std::atomic<uint64_t> preview_refresh_generation_{0};

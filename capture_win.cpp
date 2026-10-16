@@ -1,6 +1,7 @@
 #include "media/video/screen/capture_preview.hpp"
 #include "media/video/screen/video_source.hpp"
 
+#include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
@@ -15,6 +16,9 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <windows.h>
+
+#include <format>
+#include <optional>
 
 namespace {
     bool window_hidden(int64_t window_id) {
@@ -163,7 +167,8 @@ namespace driscord::media::detail {
             started->Start(&callback);
             return started;
         };
-        const auto device = gpu_device_ ? gpu_device_() : nullptr;
+        const auto hardware = gpu_device_ ? gpu_device_() : std::nullopt;
+        const auto device = hardware ? hardware->d3d : nullptr;
         std::unique_ptr<WgcTextureCapture> textures;
         if (choose_capture_route(device != nullptr, WgcTextureCapture::supported(), kind, window_method) ==
             CaptureRoute::Textures) {
@@ -189,6 +194,7 @@ namespace driscord::media::detail {
         std::unique_ptr<D3d11PreviewReader> preview_reader;
         uint64_t preview_refresh_generation = preview_refresh_generation_;
         bool preview_failed = false;
+        bool gpu_preview_failed = false;
         const auto complete_preview = [&](std::expected<std::optional<BgraVideoFrameView>, HRESULT> preview) {
             if (!preview) {
                 LOG_WARNING() << "Screen capture: Direct3D 11 RGB preview failed; disabling the preview";
@@ -198,26 +204,57 @@ namespace driscord::media::detail {
                 publish_preview(std::move(**preview));
             }
         };
+        const auto draw_preview =
+            [&](const D3d11FrameBuffer& frame, int64_t timestamp_us, D3d11PreviewReader::Mode mode) {
+                auto drawn = preview_reader->draw(frame, timestamp_us, mode);
+                if (drawn) {
+                    if (*drawn)
+                        publish_preview(std::move(**drawn));
+                    return;
+                }
+                LOG_WARNING() << "Screen capture: Direct3D 11 GPU preview failed ("
+                              << std::format("0x{:08X}", static_cast<unsigned long>(drawn.error()))
+                              << "); reading the preview back to the CPU";
+                gpu_preview_failed = true;
+                complete_preview(preview_reader->poll(frame, timestamp_us, mode));
+            };
         const auto queue_preview = [&](const D3d11FrameBuffer& frame, int64_t timestamp_us) {
             if (preview_failed || !preview_due(timestamp_us))
                 return;
+            const auto mode = preview_mode_.load();
+            const auto reader_mode = [mode]() -> std::optional<D3d11PreviewReader::Mode> {
+                switch (mode) {
+                    case PreviewMode::Remote:
+                        return D3d11PreviewReader::Mode::Remote;
+                    case PreviewMode::Bounded:
+                    case PreviewMode::BoundedAndRemote:
+                        return D3d11PreviewReader::Mode::Bounded;
+                    case PreviewMode::FullResolution:
+                    case PreviewMode::FullResolutionAndRemote:
+                        return D3d11PreviewReader::Mode::FullResolution;
+                    case PreviewMode::Disabled:
+                        return std::nullopt;
+                }
+                LOG_ERROR() << "queue_preview: invalid preview mode " << static_cast<int>(mode);
+                return std::nullopt;
+            }();
+            if (!reader_mode)
+                return;
             if (!preview_reader)
                 preview_reader = std::make_unique<D3d11PreviewReader>(device);
-            switch (preview_mode_.load()) {
-                case PreviewMode::Remote:
-                    complete_preview(preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::Remote));
+            const auto route =
+                gpu_preview_failed
+                    ? PreviewRoute::Cpu
+                    : choose_preview_route(mode, luid_value(device->luid), render_adapter_ ? render_adapter_() : 0);
+            switch (route) {
+                case PreviewRoute::Gpu:
+                    draw_preview(frame, timestamp_us, *reader_mode);
                     return;
-                case PreviewMode::Bounded:
-                    complete_preview(preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::Bounded));
-                    return;
-                case PreviewMode::FullResolution:
-                    complete_preview(
-                        preview_reader->poll(frame, timestamp_us, D3d11PreviewReader::Mode::FullResolution));
-                    return;
-                case PreviewMode::Disabled:
+                case PreviewRoute::Cpu:
+                    complete_preview(preview_reader->poll(frame, timestamp_us, *reader_mode));
                     return;
             }
-            LOG_ERROR() << "queue_preview: invalid preview mode " << static_cast<int>(preview_mode_.load());
+            LOG_ERROR() << "queue_preview: invalid preview route " << static_cast<int>(route);
         };
         const std::function<void()> texture_probe = [&] {
             const auto now = CaptureHold::Clock::now();

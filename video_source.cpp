@@ -42,12 +42,14 @@ namespace driscord::media::detail {
                                            PausedCallback on_capture_paused,
                                            PreviewCallback on_preview,
                                            GpuDeviceProvider gpu_device,
+                                           AdapterProvider render_adapter,
                                            int injected_max_fps)
         : VideoSource()
         , on_error_(std::move(on_error))
         , on_capture_ended_(std::move(on_capture_ended))
         , on_capture_paused_(std::move(on_capture_paused))
         , gpu_device_(std::move(gpu_device))
+        , render_adapter_(std::move(render_adapter))
         , on_preview_(std::move(on_preview))
         , max_fps_(injected_max_fps) {
         if (injected_max_fps <= 0 || injected_max_fps > kMaxScreenFps)
@@ -194,9 +196,9 @@ namespace driscord::media::detail {
                 case LocalPreviewMode::Disabled:
                     return remote_preview_enabled_ ? PreviewMode::Remote : PreviewMode::Disabled;
                 case LocalPreviewMode::Bounded:
-                    return PreviewMode::Bounded;
+                    return remote_preview_enabled_ ? PreviewMode::BoundedAndRemote : PreviewMode::Bounded;
                 case LocalPreviewMode::FullResolution:
-                    return PreviewMode::FullResolution;
+                    return remote_preview_enabled_ ? PreviewMode::FullResolutionAndRemote : PreviewMode::FullResolution;
             }
             LOG_ERROR() << "update_preview_mode: invalid local preview mode " << static_cast<int>(local_preview_mode_);
             return PreviewMode::Disabled;
@@ -211,8 +213,10 @@ namespace driscord::media::detail {
             case PreviewMode::Remote:
                 return fit_within(width, height, kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
             case PreviewMode::Bounded:
+            case PreviewMode::BoundedAndRemote:
                 return fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
             case PreviewMode::FullResolution:
+            case PreviewMode::FullResolutionAndRemote:
                 return {width, height};
             case PreviewMode::Disabled:
                 return {};
@@ -231,6 +235,8 @@ namespace driscord::media::detail {
                     return kRemotePreviewMaxFps;
                 case PreviewMode::Bounded:
                 case PreviewMode::FullResolution:
+                case PreviewMode::BoundedAndRemote:
+                case PreviewMode::FullResolutionAndRemote:
                     return kLocalPreviewMaxFps;
                 case PreviewMode::Disabled:
                     return 0;
@@ -309,13 +315,14 @@ namespace driscord::media::detail {
         return std::make_shared<std::vector<uint8_t>>(size);
     }
 
-    void DesktopVideoSource::publish_preview(BgraVideoFrameView frame) {
+    void DesktopVideoSource::publish_preview(VideoFrameView frame) {
         const auto mode = preview_mode_.load();
         if (mode == PreviewMode::Disabled || !on_preview_)
             return;
+        const auto* bgra = std::get_if<BgraVideoFrameView>(&frame);
         // Discard a pending local readback after the local view has closed.
         if (mode == PreviewMode::Remote &&
-            (frame.width > kRemotePreviewMaxWidth || frame.height > kRemotePreviewMaxHeight))
+            (!bgra || bgra->width > kRemotePreviewMaxWidth || bgra->height > kRemotePreviewMaxHeight))
             return;
         on_preview_(std::move(frame));
     }

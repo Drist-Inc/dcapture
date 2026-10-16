@@ -37,10 +37,10 @@ namespace driscord::media {
               callbacks.on_ended,
               callbacks.on_paused,
               callbacks.on_preview,
-              [hardware = runtime->hardware_video]() -> std::shared_ptr<detail::D3dDevice> {
-                  const auto found = hardware ? hardware->device() : std::nullopt;
-                  return found ? found->d3d : nullptr;
+              [hardware = runtime->hardware_video]() -> std::optional<detail::HardwareDevice> {
+                  return hardware ? hardware->device() : std::nullopt;
               },
+              [hardware = runtime->hardware_video] { return hardware ? hardware->render_adapter() : int64_t{0}; },
               injected_max_fps)) {}
 
     ScreenCapture::Impl::~Impl() { source->stop_capture(); }

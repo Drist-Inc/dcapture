@@ -1,11 +1,21 @@
 #include "media/video/screen/video_source.hpp"
 
+#include "media/video/codecs/hardware_encoding.hpp"
+#include "media/video/gpu/cv_pixel_frame_mac.hpp"
+#include "media/video/gpu/frame_geometry.hpp"
+#include "media/video/screen/sck_capture_mac.hpp"
+
+#include "libyuv/convert_argb.h"
+#include "modules/desktop_capture/desktop_and_cursor_composer.h"
 #include "modules/desktop_capture/desktop_capture_options.h"
 #include "modules/desktop_capture/desktop_frame.h"
+#include "rtc_base/time_utils.h"
 #include "utils/log.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+
+#include <array>
 
 namespace driscord::media::detail {
 
@@ -18,6 +28,13 @@ namespace driscord::media::detail {
                 return granted;
             }();
             (void) allowed;
+        }
+
+        std::unique_ptr<webrtc::DesktopCapturer> with_cursor(std::unique_ptr<webrtc::DesktopCapturer> capturer,
+                                                             const webrtc::DesktopCaptureOptions& options) {
+            if (!capturer)
+                return nullptr;
+            return std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
         }
     } // namespace
 
@@ -42,9 +59,9 @@ namespace driscord::media::detail {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:
-                return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+                return with_cursor(webrtc::DesktopCapturer::CreateScreenCapturer(options), options);
             case DesktopCaptureKind::Window:
-                return webrtc::DesktopCapturer::CreateWindowCapturer(options);
+                return with_cursor(webrtc::DesktopCapturer::CreateWindowCapturer(options), options);
             case DesktopCaptureKind::Portal:
                 return nullptr;
         }
@@ -58,38 +75,160 @@ namespace driscord::media::detail {
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
         request_screen_capture_access();
-        auto capturer = [kind, window_method] {
-            switch (kind) {
-                case DesktopCaptureKind::Screen: {
-                    // SCK uses the listed display ID but cannot enumerate sources or capture a synchronous thumbnail.
-                    auto options = webrtc::DesktopCaptureOptions::CreateDefault();
-                    options.set_allow_sck_capturer(true);
-                    options.set_allow_iosurface(true);
-                    return webrtc::DesktopCapturer::CreateScreenCapturer(options);
+        const auto webrtc_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
+            auto started = [kind, window_method] {
+                switch (kind) {
+                    case DesktopCaptureKind::Screen: {
+                        auto options = webrtc::DesktopCaptureOptions::CreateDefault();
+                        options.set_allow_sck_capturer(true);
+                        options.set_allow_iosurface(true);
+                        options.set_prefer_cursor_embedded(true);
+                        return with_cursor(webrtc::DesktopCapturer::CreateScreenCapturer(options), options);
+                    }
+                    case DesktopCaptureKind::Window:
+                    case DesktopCaptureKind::Portal:
+                        return make_capturer(kind, window_method);
                 }
-                case DesktopCaptureKind::Window:
-                case DesktopCaptureKind::Portal:
-                    return make_capturer(kind, window_method);
+                LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
+                return std::unique_ptr<webrtc::DesktopCapturer>{};
+            }();
+            if (!started || !started->SelectSource(source_id))
+                return nullptr;
+            started->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
+            started->Start(this);
+            return started;
+        };
+        const auto video_toolbox = [this] {
+            const auto device = gpu_device_ ? gpu_device_() : std::nullopt;
+            return device && device->backend == HardwareBackend::VideoToolbox;
+        };
+        std::unique_ptr<SckCapture> sck;
+        if (kind == DesktopCaptureKind::Screen && video_toolbox()) {
+            const auto [max_width, max_height] = [this] {
+                std::scoped_lock lock(mutex_);
+                return max_resolution_;
+            }();
+            auto started = SckCapture::start(source_id, {max_width, max_height}, max_fps);
+            if (started) {
+                sck = std::move(*started);
+                LOG_INFO() << "Screen capture: ScreenCaptureKit 420v into VideoToolbox";
+            } else {
+                LOG_INFO() << "Screen capture: WebRTC capturer, " << started.error();
             }
-            LOG_ERROR() << "Desktop capture: unknown kind " << static_cast<int>(kind);
-            return std::unique_ptr<webrtc::DesktopCapturer>{};
-        }();
-        if (!capturer) {
-            ready(false);
-            report_error("Google WebRTC desktop capturer is unavailable");
-            return;
         }
-        if (!capturer->SelectSource(source_id)) {
-            ready(false);
-            report_error("Google WebRTC desktop source selection failed");
-            return;
+        std::unique_ptr<webrtc::DesktopCapturer> capturer;
+        if (!sck) {
+            capturer = webrtc_capturer();
+            if (!capturer) {
+                ready(false);
+                report_error("Google WebRTC desktop capturer or source is unavailable");
+                return;
+            }
         }
-        capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-        capturer->Start(this);
         ready(true);
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest;
+        uint64_t previewed_generation = preview_refresh_generation_;
+        bool readback_failed = false;
+        const auto read_preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
+            const auto size = preview_size(frame.width(), frame.height());
+            if (size.width <= 1 || size.height <= 1)
+                return;
+            const auto view = size.width == frame.width() && size.height == frame.height()
+                                  ? webrtc::scoped_refptr<webrtc::VideoFrameBuffer>(&frame)
+                                  : frame.Scale(size.width, size.height);
+            std::array types{webrtc::VideoFrameBuffer::Type::kNV12};
+            const auto mapped = view ? view->GetMappedFrameBuffer(types) : nullptr;
+            const auto* nv12 = mapped ? mapped->GetNV12() : nullptr;
+            const int row_bytes = size.width * 4;
+            auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
+            if (!nv12 || libyuv::NV12ToARGBMatrix(nv12->DataY(),
+                                                  nv12->StrideY(),
+                                                  nv12->DataUV(),
+                                                  nv12->StrideUV(),
+                                                  pixels->data(),
+                                                  row_bytes,
+                                                  &libyuv::kYuvH709Constants,
+                                                  size.width,
+                                                  size.height) != 0) {
+                if (!std::exchange(readback_failed, true))
+                    LOG_WARNING() << "Screen capture: cannot read the ScreenCaptureKit frame for the preview";
+                return;
+            }
+            publish_preview(BgraVideoFrameView{.data = pixels->data(),
+                                               .stride = row_bytes,
+                                               .width = size.width,
+                                               .height = size.height,
+                                               .timestamp_us = timestamp_us,
+                                               .keep_alive = pixels});
+        };
+        const auto preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
+            if (!preview_due(timestamp_us))
+                return;
+            previewed_generation = preview_refresh_generation_;
+            const auto route = choose_preview_route(preview_mode_.load(), 1, 1);
+            switch (route) {
+                case PreviewRoute::Gpu:
+                    if (const auto* pixels = CvPixelFrameBuffer::from(frame))
+                        publish_preview(pixels->gpu_view(timestamp_us));
+                    return;
+                case PreviewRoute::Cpu:
+                    read_preview(frame, timestamp_us);
+                    return;
+            }
+            LOG_ERROR() << "Screen capture: no preview route " << static_cast<int>(route);
+        };
+        const std::function<void()> sck_probe = [&] {
+            const auto now = CaptureHold::Clock::now();
+            webrtc::scoped_refptr<webrtc::VideoFrameBuffer> frame;
+            const auto result = sck->poll(frame);
+            switch (result) {
+                case SckCapture::Poll::Frame: {
+                    latest = frame;
+                    hold_.on_live(now);
+                    const auto timestamp_us = webrtc::TimeMicros();
+                    (void) submit_native(frame, timestamp_us);
+                    preview(*frame, timestamp_us);
+                    return;
+                }
+                case SckCapture::Poll::NoFrame: {
+                    if (!latest) {
+                        hold_.on_unavailable(now);
+                        return;
+                    }
+                    hold_.on_live(now);
+                    const auto timestamp_us = webrtc::TimeMicros();
+                    if (previewed_generation != preview_refresh_generation_)
+                        preview(*latest, timestamp_us);
+                    repeat_idle_frame(timestamp_us, latest);
+                    return;
+                }
+                case SckCapture::Poll::Failed:
+                    LOG_WARNING() << "Screen capture: ScreenCaptureKit failed; capturing with the WebRTC capturer";
+                    sck.reset();
+                    latest = nullptr;
+                    return;
+            }
+            LOG_ERROR() << "Screen capture: no ScreenCaptureKit result " << static_cast<int>(result);
+        };
+        const std::function<void()> cpu_probe = [&capturer] { capturer->CaptureFrame(); };
         auto deadline = std::chrono::steady_clock::now();
-        while (capture_tick([&capturer] { capturer->CaptureFrame(); }, false, max_fps, deadline)) {
-        }
+        do {
+            if (sck && !video_toolbox()) {
+                LOG_INFO()
+                    << "Screen capture: VideoToolbox encoding is off or lost; capturing with the WebRTC capturer";
+                sck.reset();
+                latest = nullptr;
+            }
+            if (!sck && !capturer) {
+                capturer = webrtc_capturer();
+                if (!capturer) {
+                    OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
+                    break;
+                }
+            }
+            if (!capture_tick(sck ? sck_probe : cpu_probe, false, max_fps, deadline))
+                break;
+        } while (true);
     }
 
 } // namespace driscord::media::detail

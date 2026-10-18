@@ -85,6 +85,10 @@ namespace driscord::media {
         return detail::DesktopVideoSource::sources(kind);
     }
 
+    std::optional<uint32_t> ScreenCapture::window_process(int64_t window_id) {
+        return detail::DesktopVideoSource::window_process(window_id);
+    }
+
     DesktopCaptureThumbnail
     ScreenCapture::thumbnail(DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height) {
         return detail::DesktopVideoSource::grab_thumbnail(kind, source_id, max_width, max_height);

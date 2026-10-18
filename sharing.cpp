@@ -3,10 +3,47 @@
 #include "media/runtime.hpp"
 #include "utils/log.hpp"
 
+#include <optional>
 #include <span>
+#include <string>
 #include <utility>
 
 namespace driscord::media {
+
+    namespace {
+        std::optional<AudioCaptureTarget> source_audio(const CaptureSelection& selection) {
+            switch (selection.kind) {
+                case DesktopCaptureKind::Screen:
+                    return AudioCaptureTarget{.scope = AudioCaptureScope::Everything};
+                case DesktopCaptureKind::Window: {
+                    const auto process = ScreenCapture::window_process(selection.id);
+                    if (!process) {
+                        LOG_WARNING() << "Screen share: the window's process is unknown, so its sound is not shared";
+                        return std::nullopt;
+                    }
+                    return AudioCaptureTarget{.scope = AudioCaptureScope::Process, .id = std::to_string(*process)};
+                }
+                case DesktopCaptureKind::Portal:
+                    LOG_INFO() << "Screen share: the portal does not say what it shares, so no sound follows it";
+                    return std::nullopt;
+            }
+            LOG_ERROR() << "Screen share: unknown capture kind " << static_cast<int>(selection.kind);
+            return std::nullopt;
+        }
+
+        std::optional<AudioCaptureTarget> requested_audio(const SharingRequest& request) {
+            switch (request.audio) {
+                case ShareAudio::Source:
+                    return source_audio(request.selection);
+                case ShareAudio::Off:
+                    return std::nullopt;
+                case ShareAudio::Target:
+                    return request.audio_target;
+            }
+            LOG_ERROR() << "Screen share: unknown audio choice " << static_cast<int>(request.audio);
+            return std::nullopt;
+        }
+    } // namespace
 
     ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks)
         : runtime_(runtime)
@@ -127,7 +164,10 @@ namespace driscord::media {
                 list(DesktopCaptureKind::Screen);
                 list(DesktopCaptureKind::Window);
             }
-            auto audio = SystemAudioCapture::list_sinks();
+            std::vector<AudioCaptureTarget> audio{{.scope = AudioCaptureScope::Everything}};
+            for (auto& target : SystemAudioCapture::list_targets()) {
+                audio.push_back(std::move(target));
+            }
             std::vector<CaptureSelection> pictured;
             if (thumbnail_width > 0 && thumbnail_height > 0) {
                 for (const auto& target : video) {
@@ -231,22 +271,23 @@ namespace driscord::media {
             return StartResult::Failed;
         }
         std::unique_ptr<SystemAudioCapture> system_audio;
-        if (request.share_audio) {
+        if (const auto audio = requested_audio(request)) {
             system_audio = SystemAudioCapture::create();
-            if (!system_audio || !system_audio->start(request.audio_target, [this](std::span<const int16_t> frame) {
+            if (system_audio && !system_audio->start(audio->scope, audio->id, [this](std::span<const int16_t> frame) {
                     runtime_.submit_system_audio_10ms(frame);
                 })) {
-                capture_.stop();
-                return StartResult::Failed;
+                LOG_WARNING() << "Screen share: the chosen sound cannot be captured, so the share goes without it";
+                system_audio.reset();
             }
         }
+        const bool with_audio = system_audio != nullptr;
         bool overtaken = false;
         {
             std::scoped_lock lock(mutex_);
             overtaken = requests_.overtaken(id);
             if (!overtaken) {
                 system_audio_ = std::move(system_audio);
-                state_.start(request.share_audio, capture_.paused());
+                state_.start(with_audio, capture_.paused());
                 selection_ = request.selection;
                 worker_.schedule([this, state = state_.state()] {
                     if (callbacks_.on_changed) {
@@ -262,7 +303,7 @@ namespace driscord::media {
             }
             return StartResult::Overtaken;
         }
-        return StartResult::Started;
+        return with_audio || request.audio == ShareAudio::Off ? StartResult::Started : StartResult::StartedWithoutAudio;
     }
 
     void ScreenSharing::stop() {

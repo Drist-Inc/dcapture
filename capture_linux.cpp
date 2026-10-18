@@ -22,7 +22,14 @@
 #if defined(WEBRTC_USE_X11)
 #include "modules/desktop_capture/linux/x11/shared_x_display.h"
 #include "modules/desktop_capture/linux/x11/x_error_trap.h"
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <fstream>
+#include <string>
 #endif
 
 namespace {
@@ -37,6 +44,101 @@ namespace {
         webrtc::XErrorTrap error_trap(display->display());
         const Status found = XGetWindowAttributes(display->display(), static_cast<::Window>(window_id), &attributes);
         return error_trap.GetLastErrorAndDisable() == 0 && found != 0 && attributes.map_state != IsViewable;
+    }
+
+    struct XResClientIdSpec {
+        XID client;
+        unsigned int mask;
+    };
+
+    struct XResClientIdValue {
+        XResClientIdSpec spec;
+        long length;
+        void* value;
+    };
+
+    constexpr unsigned int kXResLocalClientPidMask = 1u << 1;
+
+    struct LibXRes {
+        Status (*query_client_ids)(Display*, long, XResClientIdSpec*, long*, XResClientIdValue**) = nullptr;
+        pid_t (*client_pid)(XResClientIdValue*) = nullptr;
+        void (*destroy_client_ids)(long, XResClientIdValue*) = nullptr;
+    };
+
+    const LibXRes& libxres() {
+        static const LibXRes library = [] {
+            void* handle = dlopen("libXRes.so.1", RTLD_NOW | RTLD_LOCAL);
+            if (!handle)
+                return LibXRes{};
+            LibXRes loaded{
+                .query_client_ids =
+                    reinterpret_cast<decltype(LibXRes::query_client_ids)>(dlsym(handle, "XResQueryClientIds")),
+                .client_pid = reinterpret_cast<decltype(LibXRes::client_pid)>(dlsym(handle, "XResGetClientPid")),
+                .destroy_client_ids =
+                    reinterpret_cast<decltype(LibXRes::destroy_client_ids)>(dlsym(handle, "XResClientIdsDestroy")),
+            };
+            if (loaded.query_client_ids && loaded.client_pid && loaded.destroy_client_ids)
+                return loaded;
+            dlclose(handle);
+            return LibXRes{};
+        }();
+        return library;
+    }
+
+    pid_t client_process(Display* display, ::Window window) {
+        const auto& xres = libxres();
+        if (!xres.query_client_ids)
+            return 0;
+        XResClientIdSpec spec{.client = window, .mask = kXResLocalClientPidMask};
+        long count = 0;
+        XResClientIdValue* ids = nullptr;
+        webrtc::XErrorTrap error_trap(display);
+        const Status status = xres.query_client_ids(display, 1, &spec, &count, &ids);
+        pid_t process = 0;
+        if (error_trap.GetLastErrorAndDisable() == 0 && status == Success) {
+            for (long i = 0; i < count && process <= 0; ++i) process = xres.client_pid(&ids[i]);
+        }
+        if (ids)
+            xres.destroy_client_ids(count, ids);
+        return process > 0 ? process : 0;
+    }
+
+    pid_t declared_process(Display* display, ::Window window) {
+        webrtc::XErrorTrap error_trap(display);
+        Atom type = None;
+        int format = 0;
+        unsigned long count = 0;
+        unsigned long remaining = 0;
+        unsigned char* data = nullptr;
+        const int status = XGetWindowProperty(display,
+                                              window,
+                                              XInternAtom(display, "_NET_WM_PID", True),
+                                              0,
+                                              1,
+                                              False,
+                                              XA_CARDINAL,
+                                              &type,
+                                              &format,
+                                              &count,
+                                              &remaining,
+                                              &data);
+        pid_t process = 0;
+        if (error_trap.GetLastErrorAndDisable() == 0 && status == Success && data && format == 32 && count == 1)
+            process = static_cast<pid_t>(*reinterpret_cast<const unsigned long*>(data));
+        if (data)
+            XFree(data);
+        return process;
+    }
+
+    bool user_process(pid_t pid) {
+        if (pid <= 1)
+            return false;
+        const std::string path = "/proc/" + std::to_string(pid);
+        struct stat info{};
+        if (stat(path.c_str(), &info) != 0 || info.st_uid != getuid())
+            return false;
+        std::ifstream command(path + "/cmdline");
+        return command.peek() != std::ifstream::traits_type::eof();
     }
 #endif
 #if defined(WEBRTC_USE_PIPEWIRE)
@@ -136,6 +238,23 @@ namespace driscord::media::detail {
         return webrtc::BaseCapturerPipeWire::IsSupported();
 #else
         return false;
+#endif
+    }
+
+    std::optional<uint32_t> DesktopVideoSource::window_process([[maybe_unused]] int64_t window_id) {
+#if defined(WEBRTC_USE_X11)
+        const auto display = webrtc::SharedXDisplay::CreateDefault();
+        if (!display)
+            return std::nullopt;
+        const auto window = static_cast<::Window>(window_id);
+        pid_t process = client_process(display->display(), window);
+        if (process == 0)
+            process = declared_process(display->display(), window);
+        if (!user_process(process))
+            return std::nullopt;
+        return static_cast<uint32_t>(process);
+#else
+        return std::nullopt;
 #endif
     }
 

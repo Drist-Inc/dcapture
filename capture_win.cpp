@@ -1,6 +1,7 @@
 #include "media/video/screen/capture_preview.hpp"
 #include "media/video/screen/video_source.hpp"
 
+#include "media/audio/system/process_win.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
@@ -18,7 +19,9 @@
 #include <windows.h>
 
 #include <format>
+#include <iterator>
 #include <optional>
+#include <string_view>
 
 namespace {
     bool window_hidden(int64_t window_id) {
@@ -29,6 +32,29 @@ namespace {
             return true;
         DWORD cloaked = 0;
         return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+    }
+
+    std::optional<DWORD> core_window_process(HWND frame, DWORD frame_process) {
+        struct Search {
+            DWORD frame_process;
+            std::optional<DWORD> app;
+        } search{.frame_process = frame_process, .app = std::nullopt};
+        EnumChildWindows(
+            frame,
+            [](HWND child, LPARAM param) -> BOOL {
+                auto& found = *reinterpret_cast<Search*>(param);
+                wchar_t name[64]{};
+                DWORD process = 0;
+                if (GetClassNameW(child, name, static_cast<int>(std::size(name))) > 0 &&
+                    std::wstring_view(name) == L"Windows.UI.Core.CoreWindow" &&
+                    GetWindowThreadProcessId(child, &process) != 0 && process != 0 && process != found.frame_process) {
+                    found.app = process;
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&search));
+        return search.app;
     }
     class CaptureThreadContext final {
     public:
@@ -75,6 +101,20 @@ namespace {
 namespace driscord::media::detail {
 
     bool DesktopVideoSource::portal_available() { return false; }
+
+    std::optional<uint32_t> DesktopVideoSource::window_process(int64_t window_id) {
+        const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(window_id));
+        DWORD process = 0;
+        if (GetWindowThreadProcessId(window, &process) == 0 || process == 0)
+            return std::nullopt;
+        if (application_frame_host(process)) {
+            const auto app = core_window_process(window, process);
+            if (!app)
+                return std::nullopt;
+            process = *app;
+        }
+        return app_root_process(process);
+    }
 
     void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
         const auto remaining = deadline - std::chrono::steady_clock::now();

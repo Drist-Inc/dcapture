@@ -22,13 +22,20 @@ namespace driscord::media {
 
     class WebRtcRuntime;
 
+    enum class ShareAudio
+    {
+        Source,
+        Off,
+        Target,
+    };
+
     struct SharingRequest {
         CaptureSelection selection;
         int max_width = 0;
         int max_height = 0;
         int fps = 0;
-        bool share_audio = false;
-        std::string audio_target;
+        ShareAudio audio = ShareAudio::Off;
+        AudioCaptureTarget audio_target;
     };
 
     class ScreenSharing final {

@@ -40,6 +40,23 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::portal_available() { return false; }
 
+    std::optional<uint32_t> DesktopVideoSource::window_process(int64_t window_id) {
+        const CFArrayRef windows =
+            CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(window_id));
+        if (!windows)
+            return std::nullopt;
+        std::optional<uint32_t> process;
+        if (CFArrayGetCount(windows) > 0) {
+            const auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows, 0));
+            const auto owner = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowOwnerPID));
+            int pid = 0;
+            if (owner && CFNumberGetValue(owner, kCFNumberIntType, &pid) && pid > 0)
+                process = static_cast<uint32_t>(pid);
+        }
+        CFRelease(windows);
+        return process;
+    }
+
     void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
         // CGDisplayStream delivers IOSurface and damage updates on the capture thread's run loop.
         for (auto now = std::chrono::steady_clock::now(); now < deadline; now = std::chrono::steady_clock::now()) {

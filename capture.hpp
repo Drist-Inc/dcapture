@@ -94,6 +94,7 @@ namespace driscord::media {
 
         [[nodiscard]] static bool portal_available();
         [[nodiscard]] static std::vector<DesktopCaptureSource> sources(DesktopCaptureKind kind);
+        [[nodiscard]] static std::optional<uint32_t> window_process(int64_t window_id);
         [[nodiscard]] static DesktopCaptureThumbnail
         thumbnail(DesktopCaptureKind kind, int64_t source_id, int max_width, int max_height);
 

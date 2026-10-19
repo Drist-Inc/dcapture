@@ -8,7 +8,9 @@
 #include "libyuv/convert_argb.h"
 #include "libyuv/convert_from_argb.h"
 #include "libyuv/scale_argb.h"
+#if !defined(__ANDROID__)
 #include "modules/desktop_capture/desktop_frame.h"
+#endif
 #include "rtc_base/time_utils.h"
 
 #include <algorithm>
@@ -21,6 +23,7 @@
 #include <stdexcept>
 #include <utility>
 
+#if !defined(__ANDROID__)
 namespace {
     using namespace driscord::media;
     using namespace driscord::media::detail;
@@ -34,6 +37,7 @@ namespace {
     }
 
 } // namespace
+#endif
 
 namespace driscord::media::detail {
 
@@ -379,6 +383,7 @@ namespace driscord::media::detail {
             (void) repeat_held_frame(timestamp_us);
     }
 
+#if !defined(__ANDROID__)
     std::vector<DesktopCaptureSource> DesktopVideoSource::sources(DesktopCaptureKind kind) {
         std::vector<DesktopCaptureSource> result;
         auto capturer = make_capturer(kind);
@@ -519,6 +524,7 @@ namespace driscord::media::detail {
         }
         return true;
     }
+#endif
 
     bool DesktopVideoSource::capture_tick(const std::function<void()>& probe,
                                           bool hidden,
@@ -588,6 +594,7 @@ namespace driscord::media::detail {
         return current == CaptureState::Paused || current == CaptureState::FailedPaused;
     }
 
+#if !defined(__ANDROID__)
     void DesktopVideoSource::OnCaptureResult(webrtc::DesktopCapturer::Result result,
                                              std::unique_ptr<webrtc::DesktopFrame> frame) {
         if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
@@ -633,5 +640,6 @@ namespace driscord::media::detail {
                            Preview::Include);
 #endif
     }
+#endif
 
 } // namespace driscord::media::detail

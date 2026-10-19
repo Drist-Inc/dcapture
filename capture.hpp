@@ -1,5 +1,7 @@
 #pragma once
 
+#include "media/timing_stats.hpp"
+
 #include "media/media_config.hpp"
 #include "media/types.hpp"
 #include <optional>
@@ -13,6 +15,29 @@
 #include <vector>
 
 namespace driscord::media {
+
+    struct CaptureMetrics {
+        uint64_t received = 0;
+        uint64_t upstream_skipped = 0;
+        uint64_t rate_limited = 0;
+        uint64_t converted = 0;
+        uint64_t replaced = 0;
+        uint64_t consumed = 0;
+        uint64_t no_slot = 0;
+        uint64_t received_span_us = 0;
+        uint64_t conversion_us = 0;
+        uint64_t conversion_max_us = 0;
+        TimingStats intervals;
+        TimingStats pts_intervals;
+        TimingStats conversion;
+        TimingStats age;
+        TimingStats import_time;
+        TimingStats render_submit_time;
+        TimingStats cuda_map_time;
+        TimingStats copy_submit_time;
+        TimingStats sync_time;
+        TimingStats release_time;
+    };
 
     enum class DesktopCaptureKind
     {

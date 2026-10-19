@@ -289,6 +289,7 @@ namespace driscord::media::detail {
                                          const std::function<void(bool)>& ready) {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_native_frame;
         CaptureCallback callback(*this, latest_native_frame);
+        std::function<bool(std::chrono::steady_clock::time_point)> wait_for_frame;
 #if defined(WEBRTC_USE_PIPEWIRE)
         CaptureThreadContext context;
         const auto nvenc_device = [this]() -> std::optional<HardwareDevice> {
@@ -308,7 +309,13 @@ namespace driscord::media::detail {
                     std::scoped_lock lock(mutex_);
                     max_size = {max_resolution_.first, max_resolution_.second};
                 }
-                gpu = std::make_unique<PipeWireGpuCapture>(std::move(*converter), max_size);
+                gpu = std::make_unique<PipeWireGpuCapture>(std::move(*converter), max_size, max_fps);
+                wait_for_frame = [&](auto deadline) {
+                    if (gpu->active())
+                        return gpu->wait_until(deadline);
+                    wait_until(deadline);
+                    return false;
+                };
                 const auto node = cuda_render_node(*driver, device->device.ordinal);
                 gpu_adapter = node ? device_number(*node) : 0;
                 LOG_INFO() << "Screen capture: PipeWire DMA-BUF into CUDA NV12 on " << device->name;
@@ -332,6 +339,14 @@ namespace driscord::media::detail {
             report_error("Google WebRTC desktop source selection failed");
             return;
         }
+#if defined(WEBRTC_USE_PIPEWIRE)
+        {
+            std::scoped_lock lock(mutex_);
+            capture_metrics_ = [capture = gpu.get()](bool reset) -> std::optional<CaptureMetrics> {
+                return capture ? std::optional(capture->stats(reset)) : std::nullopt;
+            };
+        }
+#endif
         capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
         capturer->Start(&callback);
         ready(true);
@@ -442,10 +457,16 @@ namespace driscord::media::detail {
 #if defined(WEBRTC_USE_X11)
             hidden = kind == DesktopCaptureKind::Window && window_hidden(source_id, display);
 #endif
-            if (!capture_tick(probe, hidden, max_fps, deadline)) {
+            if (!capture_tick(probe, hidden, max_fps, deadline, wait_for_frame)) {
                 break;
             }
         } while (true);
+#if defined(WEBRTC_USE_PIPEWIRE)
+        {
+            std::scoped_lock lock(mutex_);
+            capture_metrics_ = {};
+        }
+#endif
     }
 
 } // namespace driscord::media::detail

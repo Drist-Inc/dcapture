@@ -91,6 +91,7 @@ namespace driscord::media::detail {
         [[nodiscard]] bool capture_failed() const noexcept;
         [[nodiscard]] bool capture_paused() const noexcept;
         [[nodiscard]] int max_fps() const noexcept;
+        [[nodiscard]] std::optional<CaptureMetrics> capture_metrics(bool reset = false);
 
         bool is_screencast() const override;
         std::optional<bool> needs_denoising() const override;
@@ -117,7 +118,8 @@ namespace driscord::media::detail {
         bool capture_tick(const std::function<void()>& probe,
                           bool hidden,
                           int max_fps,
-                          std::chrono::steady_clock::time_point& deadline);
+                          std::chrono::steady_clock::time_point& deadline,
+                          const std::function<bool(std::chrono::steady_clock::time_point)>& wait_for_frame = {});
         void report_error(std::string message) const;
         bool repeat_held_frame(int64_t timestamp_us);
         bool publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -145,6 +147,7 @@ namespace driscord::media::detail {
         std::optional<int64_t> preview_deadline_us_;
         int preview_deadline_fps_ = 0;
         std::mutex mutex_;
+        std::function<std::optional<CaptureMetrics>(bool)> capture_metrics_;
         std::vector<uint8_t> scaled_bgra_;
         std::array<PreviewPixels, 3> preview_pool_;
         LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;

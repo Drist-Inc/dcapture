@@ -520,10 +520,12 @@ namespace driscord::media::detail {
         return true;
     }
 
-    bool DesktopVideoSource::capture_tick(const std::function<void()>& probe,
-                                          bool hidden,
-                                          int max_fps,
-                                          std::chrono::steady_clock::time_point& deadline) {
+    bool
+    DesktopVideoSource::capture_tick(const std::function<void()>& probe,
+                                     bool hidden,
+                                     int max_fps,
+                                     std::chrono::steady_clock::time_point& deadline,
+                                     const std::function<bool(std::chrono::steady_clock::time_point)>& wait_for_frame) {
         if (capture_state_ != CaptureState::Running && capture_state_ != CaptureState::Paused) {
             return false;
         }
@@ -546,7 +548,13 @@ namespace driscord::media::detail {
         }
         deadline =
             std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), std::chrono::steady_clock::now());
-        wait_until(deadline);
+        if (wait_for_frame && !paused) {
+            // Follow frame arrival; idle/paused capture keeps its periodic probes.
+            if (wait_for_frame(deadline))
+                deadline = std::chrono::steady_clock::now();
+        } else {
+            wait_until(deadline);
+        }
         return capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused;
     }
 
@@ -573,6 +581,11 @@ namespace driscord::media::detail {
         preview_deadline_fps_ = 0;
         heartbeat_ = CaptureHeartbeat{};
         refresh_requested_.store(false, std::memory_order_relaxed);
+    }
+
+    std::optional<CaptureMetrics> DesktopVideoSource::capture_metrics(bool reset) {
+        std::scoped_lock lock(mutex_);
+        return capture_metrics_ ? capture_metrics_(reset) : std::nullopt;
     }
 
     int DesktopVideoSource::max_fps() const noexcept { return max_fps_.load(); }

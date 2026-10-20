@@ -38,6 +38,8 @@ namespace driscord::media {
         AudioCaptureTarget audio_target;
     };
 
+    SharingRequest limited_sharing_request(SharingRequest request, int max_height, int max_fps);
+
     class ScreenSharing final {
     public:
         struct Callbacks {
@@ -74,6 +76,7 @@ namespace driscord::media {
         void set_window_capture_method(WindowCaptureMethod method);
         [[nodiscard]] int default_fps() const;
         void set_default_fps(int fps);
+        void set_limits(int max_height, int max_fps);
 
         [[nodiscard]] Outgoing outgoing() const;
         [[nodiscard]] const ScreenCapture& capture() const;
@@ -99,6 +102,8 @@ namespace driscord::media {
         CaptureSelection selection_;
         std::unique_ptr<SystemAudioCapture> system_audio_;
         WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
+        int max_height_ = 0;
+        int max_fps_ = 0;
         int default_fps_ = kDefaultScreenFps;
         bool preview_enabled_ = false;
         bool remote_preview_enabled_ = false;

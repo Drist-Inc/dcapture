@@ -3,6 +3,7 @@
 #include "media/runtime.hpp"
 #include "utils/log.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <span>
 #include <string>
@@ -99,8 +100,30 @@ namespace driscord::media {
         }
     }
 
+    SharingRequest limited_sharing_request(SharingRequest request, int max_height, int max_fps) {
+        if (max_height > 0 && (request.max_height <= 0 || request.max_height > max_height)) {
+            const auto preset = std::ranges::find(stream_defaults::kScreenResolutions,
+                                                  max_height,
+                                                  &stream_defaults::ScreenResolution::height);
+            if (preset != stream_defaults::kScreenResolutions.end()) {
+                request.max_width = preset->width;
+                request.max_height = preset->height;
+            }
+        }
+        if (max_fps > 0 && request.fps > max_fps)
+            request.fps = max_fps;
+        return request;
+    }
+
+    void ScreenSharing::set_limits(int max_height, int max_fps) {
+        std::scoped_lock lock(mutex_);
+        max_height_ = max_height;
+        max_fps_ = max_fps;
+    }
+
     uint64_t ScreenSharing::request_start(SharingRequest request) {
         std::scoped_lock lock(mutex_);
+        request = limited_sharing_request(std::move(request), max_height_, max_fps_);
         const auto id = requests_.request();
         worker_.schedule([this, id, request = std::move(request)] { answer_start(id, request); });
         return id;

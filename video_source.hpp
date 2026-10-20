@@ -7,7 +7,9 @@
 #include "api/media_stream_interface.h"
 #include "api/video/i420_buffer.h"
 #include "media/video/video_source.hpp"
+#if !defined(__ANDROID__)
 #include "modules/desktop_capture/desktop_capturer.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -29,7 +31,10 @@ namespace driscord::media::detail {
 
     class DesktopVideoSource
         : public VideoSource
-        , private webrtc::DesktopCapturer::Callback {
+#if !defined(__ANDROID__)
+        , private webrtc::DesktopCapturer::Callback
+#endif
+    {
     public:
         enum class CaptureState
         {
@@ -62,8 +67,10 @@ namespace driscord::media::detail {
                            int injected_max_fps = kDefaultScreenFps);
         ~DesktopVideoSource() override;
 
+#if !defined(__ANDROID__)
         void OnCaptureResult(webrtc::DesktopCapturer::Result result,
                              std::unique_ptr<webrtc::DesktopFrame> frame) override;
+#endif
         bool submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us);
         void repeat_idle_frame(int64_t timestamp_us,
                                const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native = {});
@@ -105,6 +112,7 @@ namespace driscord::media::detail {
             FullResolution,
         };
 
+#if !defined(__ANDROID__)
         static std::unique_ptr<webrtc::DesktopCapturer>
         make_capturer(DesktopCaptureKind kind,
                       WindowCaptureMethod window_method = WindowCaptureMethod::Gdi,
@@ -114,6 +122,7 @@ namespace driscord::media::detail {
                          int max_fps,
                          WindowCaptureMethod window_method,
                          const std::function<void(bool)>& ready);
+#endif
         static void wait_until(std::chrono::steady_clock::time_point deadline);
         bool capture_tick(const std::function<void()>& probe,
                           bool hidden,

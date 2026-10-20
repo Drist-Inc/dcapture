@@ -3,13 +3,16 @@
 #include "media/video/gpu/frame_geometry.hpp"
 
 #include "libyuv/scale_argb.h"
+#if !defined(__ANDROID__)
 #include "modules/desktop_capture/desktop_capturer.h"
+#endif
 
 #include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#if !defined(__ANDROID__)
 namespace {
     class PreviewCapturer final
         : public webrtc::DesktopCapturer
@@ -54,6 +57,7 @@ namespace {
         webrtc::DesktopCapturer::Callback* callback_ = nullptr;
     };
 } // namespace
+#endif
 
 namespace driscord::media::detail {
     bool preview_frame_valid(const BgraVideoFrameView& frame) {
@@ -96,9 +100,11 @@ namespace driscord::media::detail {
                                   .keep_alive = pixels};
     }
 
+#if !defined(__ANDROID__)
     std::unique_ptr<webrtc::DesktopCapturer>
     make_preview_capturer(std::unique_ptr<webrtc::DesktopCapturer> capturer,
                           std::function<void(const webrtc::DesktopFrame&)> on_preview) {
         return std::make_unique<PreviewCapturer>(std::move(capturer), std::move(on_preview));
     }
+#endif
 } // namespace driscord::media::detail

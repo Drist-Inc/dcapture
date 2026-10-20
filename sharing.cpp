@@ -313,13 +313,9 @@ namespace driscord::media {
             std::scoped_lock lock(mutex_);
             system_audio = std::move(system_audio_);
             was_sharing = state_.stop();
-            if (was_sharing) {
-                worker_.schedule([this, state = state_.state()] {
-                    if (callbacks_.on_changed) {
-                        callbacks_.on_changed(state);
-                    }
-                });
-            }
+        }
+        if (was_sharing && callbacks_.on_changed) {
+            callbacks_.on_changed(SharingState::State::Off);
         }
         capture_.stop();
         if (system_audio) {

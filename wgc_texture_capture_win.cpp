@@ -109,6 +109,7 @@ namespace driscord::media::detail {
         Route route = Route::Direct;
         SizeInt32 textures_size{};
         std::shared_ptr<D3d11TexturePool> textures;
+        bool gpu_priority_raised = false;
     };
 
     WgcTextureCapture::Impl::~Impl() {
@@ -116,6 +117,8 @@ namespace driscord::media::detail {
             item->remove_Closed(closed_token);
         close(session);
         close(frame_pool);
+        if (gpu_priority_raised)
+            restore_gpu_priority();
     }
 
     std::expected<void, std::string>
@@ -184,6 +187,7 @@ namespace driscord::media::detail {
         status = session->StartCapture();
         if (FAILED(status))
             return std::unexpected(describe("StartCapture", status));
+        gpu_priority_raised = raise_gpu_priority(*d3d);
         return {};
     }
 

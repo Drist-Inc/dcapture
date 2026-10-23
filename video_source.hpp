@@ -46,12 +46,19 @@ namespace driscord::media::detail {
             StoppedFailed,
         };
 
+        enum class GpuDeviceRequest
+        {
+            Probe,
+            Snapshot,
+        };
+
         using ErrorCallback = std::function<void(std::string)>;
         using EndedCallback = std::function<void()>;
         using PausedCallback = std::function<void(bool paused)>;
-        using GpuDeviceProvider = std::function<std::optional<HardwareDevice>()>;
+        using GpuDeviceProvider = std::function<std::optional<HardwareDevice>(GpuDeviceRequest)>;
         using AdapterProvider = std::function<int64_t()>;
         using PreviewCallback = std::function<void(VideoFrameView frame)>;
+
         enum class Preview
         {
             Include,

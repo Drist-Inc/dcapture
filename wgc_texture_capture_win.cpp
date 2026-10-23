@@ -19,7 +19,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <format>
+#include <iterator>
+#include <optional>
 #include <utility>
 
 namespace driscord::media::detail {
@@ -32,6 +35,220 @@ namespace driscord::media::detail {
         constexpr auto kPixelFormat =
             ABI::Windows::Graphics::DirectX::DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized;
         constexpr INT32 kPoolBuffers = 5;
+
+        bool screen_trace_enabled() {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE", value, static_cast<DWORD>(std::size(value))) ==
+                       1 &&
+                   value[0] == L'1';
+        }
+
+        bool soft_realtime_trace_enabled() {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE_GPU_SOFT_REALTIME",
+                                           value,
+                                           static_cast<DWORD>(std::size(value))) == 1 &&
+                   value[0] == L'1';
+        }
+
+        bool paced_trace_enabled() {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE_WGC_PACED",
+                                           value,
+                                           static_cast<DWORD>(std::size(value))) == 1 &&
+                   value[0] == L'1';
+        }
+
+        struct WgcTiming {
+            uint64_t samples = 0;
+            double total_ms = 0;
+            double max_ms = 0;
+
+            void record(std::chrono::steady_clock::duration duration) {
+                const double milliseconds = std::chrono::duration<double, std::milli>(duration).count();
+                ++samples;
+                total_ms += milliseconds;
+                max_ms = std::max(max_ms, milliseconds);
+            }
+
+            double average_ms() const { return samples ? total_ms / samples : 0; }
+        };
+
+        struct WgcDuration {
+            explicit WgcDuration(WgcTiming* sample)
+                : timing(sample)
+                , started(sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+
+            ~WgcDuration() { finish(); }
+
+            void finish() {
+                if (timing) {
+                    timing->record(std::chrono::steady_clock::now() - started);
+                    timing = nullptr;
+                }
+            }
+
+            WgcTiming* timing;
+            const std::chrono::steady_clock::time_point started;
+        };
+
+        struct WgcTrace {
+            using Clock = std::chrono::steady_clock;
+
+            WgcTrace() {
+                LARGE_INTEGER frequency{};
+                if (enabled && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0)
+                    qpc_ticks_to_ms = 1000.0 / static_cast<double>(frequency.QuadPart);
+            }
+
+            const bool enabled = screen_trace_enabled();
+            Clock::time_point started = enabled ? Clock::now() : Clock::time_point{};
+            uint64_t polls = 0;
+            uint64_t frames = 0;
+            uint64_t no_frame = 0;
+            uint64_t failed = 0;
+            uint64_t empty_polls = 0;
+            uint64_t drained = 0;
+            uint64_t discarded = 0;
+            uint64_t slot_unavailable = 0;
+            uint64_t timestamp_errors = 0;
+            uint64_t timestamp_gaps = 0;
+            int64_t timestamp_gap_total = 0;
+            int64_t timestamp_gap_max = 0;
+            std::optional<int64_t> previous_timestamp;
+            double poll_total_ms = 0;
+            double poll_max_ms = 0;
+            double qpc_ticks_to_ms = 0;
+            uint64_t age_samples = 0;
+            uint64_t age_errors = 0;
+            double age_total_ms = 0;
+            double age_max_ms = 0;
+            WgcTiming device_check;
+            WgcTiming get_next;
+            WgcTiming close_frame;
+            WgcTiming metadata;
+            WgcTiming wrap_copy;
+
+            void on_frame(WGC::IDirect3D11CaptureFrame& frame) {
+                WgcDuration duration(&metadata);
+                ++drained;
+                ABI::Windows::Foundation::TimeSpan timestamp{};
+                if (FAILED(frame.get_SystemRelativeTime(&timestamp))) {
+                    ++timestamp_errors;
+                    return;
+                }
+                // SystemRelativeTime is the compositor's QPC time in 100 ns units.
+                // Use QPC explicitly rather than assuming steady_clock has its epoch.
+                LARGE_INTEGER current{};
+                if (qpc_ticks_to_ms > 0 && QueryPerformanceCounter(&current)) {
+                    const double age_ms = static_cast<double>(current.QuadPart) * qpc_ticks_to_ms -
+                                          static_cast<double>(timestamp.Duration) / 10'000.0;
+                    if (age_ms >= 0) {
+                        ++age_samples;
+                        age_total_ms += age_ms;
+                        age_max_ms = std::max(age_max_ms, age_ms);
+                    } else {
+                        ++age_errors;
+                    }
+                } else {
+                    ++age_errors;
+                }
+                if (previous_timestamp) {
+                    const int64_t gap = timestamp.Duration - *previous_timestamp;
+                    if (gap > 0) {
+                        ++timestamp_gaps;
+                        timestamp_gap_total += gap;
+                        timestamp_gap_max = std::max(timestamp_gap_max, gap);
+                    } else {
+                        ++timestamp_errors;
+                    }
+                }
+                previous_timestamp = timestamp.Duration;
+            }
+
+            void on_poll(WgcTextureCapture::Poll result, Clock::duration duration) {
+                ++polls;
+                const double milliseconds = std::chrono::duration<double, std::milli>(duration).count();
+                poll_total_ms += milliseconds;
+                poll_max_ms = std::max(poll_max_ms, milliseconds);
+                switch (result) {
+                    case WgcTextureCapture::Poll::Frame:
+                        ++frames;
+                        break;
+                    case WgcTextureCapture::Poll::NoFrame:
+                        ++no_frame;
+                        break;
+                    case WgcTextureCapture::Poll::Failed:
+                        ++failed;
+                        break;
+                }
+                report(false);
+            }
+
+            void report(bool force) {
+                if (!enabled || !polls)
+                    return;
+                const auto now = Clock::now();
+                if (!force && now - started < kScreenTraceInterval)
+                    return;
+                const double seconds = std::chrono::duration<double>(now - started).count();
+                LOG_INFO() << std::format(
+                    "Screen trace WGC: seconds={:.2f} polls={} frames={} fps={:.2f} no_frame={} failed={} "
+                    "empty_polls={} drained={} raw_fps={:.2f} discarded={} slot_unavailable={} "
+                    "raw_gap_samples={} raw_gap_avg_ms={:.3f} raw_gap_max_ms={:.3f} timestamp_errors={} "
+                    "age_samples={} age_avg_ms={:.3f} age_max_ms={:.3f} age_errors={} "
+                    "poll_avg_ms={:.3f} poll_max_ms={:.3f} "
+                    "device_check_n={} device_check_avg_ms={:.3f} device_check_max_ms={:.3f} "
+                    "get_next_n={} get_next_avg_ms={:.3f} get_next_max_ms={:.3f} "
+                    "close_frame_n={} close_frame_avg_ms={:.3f} close_frame_max_ms={:.3f} "
+                    "metadata_n={} metadata_avg_ms={:.3f} metadata_max_ms={:.3f} "
+                    "wrap_copy_n={} wrap_copy_avg_ms={:.3f} wrap_copy_max_ms={:.3f}",
+                    seconds,
+                    polls,
+                    frames,
+                    frames / seconds,
+                    no_frame,
+                    failed,
+                    empty_polls,
+                    drained,
+                    drained / seconds,
+                    discarded,
+                    slot_unavailable,
+                    timestamp_gaps,
+                    timestamp_gaps ? static_cast<double>(timestamp_gap_total) / timestamp_gaps / 10'000.0 : 0,
+                    timestamp_gap_max / 10'000.0,
+                    timestamp_errors,
+                    age_samples,
+                    age_samples ? age_total_ms / age_samples : 0,
+                    age_max_ms,
+                    age_errors,
+                    poll_total_ms / polls,
+                    poll_max_ms,
+                    device_check.samples,
+                    device_check.average_ms(),
+                    device_check.max_ms,
+                    get_next.samples,
+                    get_next.average_ms(),
+                    get_next.max_ms,
+                    close_frame.samples,
+                    close_frame.average_ms(),
+                    close_frame.max_ms,
+                    metadata.samples,
+                    metadata.average_ms(),
+                    metadata.max_ms,
+                    wrap_copy.samples,
+                    wrap_copy.average_ms(),
+                    wrap_copy.max_ms);
+                started = now;
+                polls = frames = no_frame = failed = empty_polls = drained = discarded = slot_unavailable = 0;
+                timestamp_errors = timestamp_gaps = 0;
+                timestamp_gap_total = timestamp_gap_max = 0;
+                poll_total_ms = poll_max_ms = 0;
+                age_samples = age_errors = 0;
+                age_total_ms = age_max_ms = 0;
+                device_check = get_next = close_frame = metadata = wrap_copy = {};
+            }
+        };
 
         template<typename T, size_t N>
         HRESULT activation_factory(const wchar_t (&class_name)[N], ComPtr<T>& factory) {
@@ -86,7 +303,7 @@ namespace driscord::media::detail {
         };
 
         std::expected<void, std::string>
-        start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id);
+        start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id, int max_fps);
         ~Impl();
         Poll poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
         Poll take(ComPtr<WGC::IDirect3D11CaptureFrame> captured, webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
@@ -110,19 +327,31 @@ namespace driscord::media::detail {
         SizeInt32 textures_size{};
         std::shared_ptr<D3d11TexturePool> textures;
         bool gpu_priority_raised = false;
+        ComPtr<IDXGIDevice> priority_device;
+        std::optional<INT> saved_gpu_thread_priority;
+        WgcTrace trace;
     };
 
     WgcTextureCapture::Impl::~Impl() {
+        trace.report(true);
         if (item && closed_token.value)
             item->remove_Closed(closed_token);
         close(session);
         close(frame_pool);
+        if (saved_gpu_thread_priority) {
+            const HRESULT restored = priority_device->SetGPUThreadPriority(*saved_gpu_thread_priority);
+            LOG_INFO() << std::format("Screen trace: GPU thread priority restored={} status=0x{:08X}",
+                                      *saved_gpu_thread_priority,
+                                      static_cast<unsigned long>(restored));
+        }
         if (gpu_priority_raised)
             restore_gpu_priority();
     }
 
-    std::expected<void, std::string>
-    WgcTextureCapture::Impl::start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id) {
+    std::expected<void, std::string> WgcTextureCapture::Impl::start(std::shared_ptr<D3dDevice> d3d_device,
+                                                                    DesktopCaptureKind kind,
+                                                                    int64_t source_id,
+                                                                    int max_fps) {
         d3d = std::move(d3d_device);
         d3d->device->GetImmediateContext(&context);
         auto created = create_item(kind, source_id);
@@ -164,15 +393,30 @@ namespace driscord::media::detail {
             session3->put_IsBorderRequired(false);
         // Windows 11 24H2+ defaults to 60 Hz. Let the capture loop pace fresh
         // frames; a nonzero interval also avoids older builds' zero-interval bug.
+        const bool paced_trace = trace.enabled && paced_trace_enabled();
         ComPtr<WGC::IGraphicsCaptureSession5> session5;
         if (SUCCEEDED(session.As(&session5))) {
             ABI::Windows::Foundation::TimeSpan interval{};
             interval.Duration = std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>>(
                                     kWgcMinUpdateInterval)
                                     .count();
+            if (paced_trace)
+                interval.Duration =
+                    std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>>(
+                        std::chrono::seconds(1))
+                        .count() /
+                    max_fps;
             const HRESULT configured = session5->put_MinUpdateInterval(interval);
+            if (paced_trace)
+                LOG_INFO() << std::format(
+                    "Screen trace: WGC paced max_fps={} requested_interval_100ns={} set_status=0x{:08X}",
+                    max_fps,
+                    interval.Duration,
+                    static_cast<unsigned long>(configured));
             if (FAILED(configured))
                 LOG_WARNING() << "WGC textures: " << describe("MinUpdateInterval", configured);
+        } else if (paced_trace) {
+            LOG_WARNING() << "Screen trace: WGC paced diagnostic unavailable; MinUpdateInterval is unsupported";
         }
         auto flag = closed;
         auto handler = Microsoft::WRL::Callback<
@@ -188,32 +432,84 @@ namespace driscord::media::detail {
         if (FAILED(status))
             return std::unexpected(describe("StartCapture", status));
         gpu_priority_raised = raise_gpu_priority(*d3d);
+        if (trace.enabled && soft_realtime_trace_enabled()) {
+            ComPtr<IDXGIDevice> priority_dxgi;
+            HRESULT saved = d3d->device.As(&priority_dxgi);
+            INT previous = 0;
+            if (SUCCEEDED(saved))
+                saved = priority_dxgi->GetGPUThreadPriority(&previous);
+            constexpr INT kSoftRealtimePriority = 0x40000010;
+            const HRESULT configured =
+                SUCCEEDED(saved) ? priority_dxgi->SetGPUThreadPriority(kSoftRealtimePriority) : E_ABORT;
+            INT readback = 0;
+            const HRESULT read = SUCCEEDED(configured) ? priority_dxgi->GetGPUThreadPriority(&readback) : E_ABORT;
+            if (SUCCEEDED(configured)) {
+                priority_device = std::move(priority_dxgi);
+                saved_gpu_thread_priority = previous;
+            }
+            LOG_INFO() << std::format(
+                "Screen trace: GPU soft realtime requested=0x{:08X} saved={} save_status=0x{:08X} "
+                "set_status=0x{:08X} readback=0x{:08X} read_status=0x{:08X}",
+                kSoftRealtimePriority,
+                previous,
+                static_cast<unsigned long>(saved),
+                static_cast<unsigned long>(configured),
+                static_cast<unsigned int>(readback),
+                static_cast<unsigned long>(read));
+        }
         return {};
     }
 
     WgcTextureCapture::Poll WgcTextureCapture::Impl::poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
-        if (closed->load() || FAILED(d3d->device->GetDeviceRemovedReason()))
+        if (closed->load())
             return Poll::Failed;
+        HRESULT device_status;
+        {
+            WgcDuration duration(trace.enabled ? &trace.device_check : nullptr);
+            device_status = d3d->device->GetDeviceRemovedReason();
+        }
+        if (FAILED(device_status)) {
+            LOG_WARNING() << "WGC textures: " << describe("GetDeviceRemovedReason", device_status);
+            return Poll::Failed;
+        }
         ComPtr<WGC::IDirect3D11CaptureFrame> latest;
         for (;;) {
             ComPtr<WGC::IDirect3D11CaptureFrame> next;
-            const HRESULT status = frame_pool->TryGetNextFrame(&next);
+            HRESULT status;
+            {
+                WgcDuration duration(trace.enabled ? &trace.get_next : nullptr);
+                status = frame_pool->TryGetNextFrame(&next);
+            }
             if (FAILED(status)) {
                 RTC_LOG(LS_WARNING) << "WGC textures: " << describe("TryGetNextFrame", status);
                 return Poll::Failed;
             }
             if (!next)
                 break;
-            close(latest);
-            latest = std::move(next);
+            if (trace.enabled) {
+                trace.on_frame(*next.Get());
+                if (latest)
+                    ++trace.discarded;
+            }
+            if (latest) {
+                WgcDuration duration(trace.enabled ? &trace.close_frame : nullptr);
+                close(latest);
+                latest = std::move(next);
+            } else {
+                latest = std::move(next);
+            }
         }
-        if (!latest)
+        if (!latest) {
+            if (trace.enabled)
+                ++trace.empty_polls;
             return Poll::NoFrame;
+        }
         return take(std::move(latest), frame);
     }
 
     WgcTextureCapture::Poll WgcTextureCapture::Impl::take(ComPtr<WGC::IDirect3D11CaptureFrame> captured,
                                                           webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
+        WgcDuration metadata_duration(trace.enabled ? &trace.metadata : nullptr);
         SizeInt32 content{};
         if (FAILED(captured->get_ContentSize(&content)) || content.Width <= 0 || content.Height <= 0)
             return Poll::NoFrame;
@@ -236,6 +532,8 @@ namespace driscord::media::detail {
         const int width = std::min(content.Width, static_cast<INT32>(desc.Width));
         const int height = std::min(content.Height, static_cast<INT32>(desc.Height));
         const TextureView view{{0, 0, width, height}, width, height};
+        metadata_duration.finish();
+        WgcDuration wrap_duration(trace.enabled ? &trace.wrap_copy : nullptr);
         switch (route) {
             case Route::Direct:
                 return wrap(std::move(captured), std::move(source), desc, view, frame);
@@ -263,8 +561,11 @@ namespace driscord::media::detail {
             textures_size = surface;
         }
         auto slot = textures->acquire(source, std::move(captured));
-        if (!slot)
+        if (!slot) {
+            if (trace.enabled)
+                ++trace.slot_unavailable;
             return Poll::NoFrame;
+        }
         auto wrapped = webrtc::make_ref_counted<D3d11FrameBuffer>(textures, std::move(slot), view);
         if (fresh) {
             if (auto probed = wrapped->shared_nv12(); !probed) {
@@ -292,8 +593,11 @@ namespace driscord::media::detail {
             textures_size = {view.width, view.height};
         }
         auto slot = textures->acquire();
-        if (!slot)
+        if (!slot) {
+            if (trace.enabled)
+                ++trace.slot_unavailable;
             return Poll::NoFrame;
+        }
         const D3D11_BOX region{0, 0, 0, static_cast<UINT>(view.width), static_cast<UINT>(view.height), 1};
         context->CopySubresourceRegion(slot->texture.Get(), 0, 0, 0, 0, &source, 0, &region);
         frame = webrtc::make_ref_counted<D3d11FrameBuffer>(textures, std::move(slot), view);
@@ -309,13 +613,15 @@ namespace driscord::media::detail {
     }
 
     std::expected<std::unique_ptr<WgcTextureCapture>, std::string>
-    WgcTextureCapture::start(std::shared_ptr<D3dDevice> d3d, DesktopCaptureKind kind, int64_t source_id) {
+    WgcTextureCapture::start(std::shared_ptr<D3dDevice> d3d, DesktopCaptureKind kind, int64_t source_id, int max_fps) {
+        if (max_fps <= 0)
+            return std::unexpected("the screen frame rate is invalid");
         if (!d3d || !D3d11Converter::supported(*d3d))
             return std::unexpected("the Direct3D 11 device has no video processor for BGRA to NV12");
         if (!supported())
             return std::unexpected("Windows Graphics Capture is unsupported");
         auto impl = std::make_unique<Impl>();
-        if (auto started = impl->start(std::move(d3d), kind, source_id); !started)
+        if (auto started = impl->start(std::move(d3d), kind, source_id, max_fps); !started)
             return std::unexpected(started.error());
         return std::unique_ptr<WgcTextureCapture>(new WgcTextureCapture(std::move(impl)));
     }
@@ -326,7 +632,15 @@ namespace driscord::media::detail {
     WgcTextureCapture::~WgcTextureCapture() = default;
 
     WgcTextureCapture::Poll WgcTextureCapture::poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
-        return impl_->poll(frame);
+        if (!impl_->trace.enabled)
+            return impl_->poll(frame);
+        const auto started = WgcTrace::Clock::now();
+        const Poll result = impl_->poll(frame);
+        const auto elapsed = WgcTrace::Clock::now() - started;
+        if (impl_->textures)
+            impl_->textures->trace_capture_pressure();
+        impl_->trace.on_poll(result, elapsed);
+        return result;
     }
 
 } // namespace driscord::media::detail

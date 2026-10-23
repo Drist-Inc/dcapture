@@ -19,6 +19,24 @@ namespace driscord::media {
         return fitting;
     }
 
+    std::span<const int> screen_frame_rates(int width, int height) {
+        const auto& presets = stream_defaults::kScreenResolutions;
+        const auto preset = std::ranges::find_if(presets, [width, height](const auto& resolution) {
+            return resolution.width == width && resolution.height == height;
+        });
+        const auto& rates = stream_defaults::kScreenFrameRates;
+        if (preset == presets.end())
+            return rates;
+        const auto first = std::ranges::find_if(rates, [preset](int fps) { return fps <= preset->max_fps; });
+        return {first, rates.end()};
+    }
+
+    int normalized_screen_fps(int width, int height, int fps) {
+        const auto rates = screen_frame_rates(width, height);
+        const auto selected = std::ranges::find_if(rates, [fps](int allowed) { return allowed <= fps; });
+        return selected == rates.end() ? rates.back() : *selected;
+    }
+
     void SharingState::start(bool audio, bool capture_paused) {
         phase_ = audio ? (capture_paused ? Phase::PausedScreenWithAudio : Phase::ScreenWithAudio)
                        : (capture_paused ? Phase::PausedScreen : Phase::Screen);

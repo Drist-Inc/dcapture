@@ -37,8 +37,12 @@ namespace driscord::media {
               callbacks.on_ended,
               callbacks.on_paused,
               callbacks.on_preview,
-              [hardware = runtime->hardware_video]() -> std::optional<detail::HardwareDevice> {
-                  return hardware ? hardware->device() : std::nullopt;
+              [hardware = runtime->hardware_video](
+                  detail::DesktopVideoSource::GpuDeviceRequest request) -> std::optional<detail::HardwareDevice> {
+                  if (!hardware)
+                      return std::nullopt;
+                  return request == detail::DesktopVideoSource::GpuDeviceRequest::Probe ? hardware->device()
+                                                                                        : hardware->device_snapshot();
               },
               [hardware = runtime->hardware_video] { return hardware ? hardware->render_adapter() : int64_t{0}; },
               injected_max_fps)) {}

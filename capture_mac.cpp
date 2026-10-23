@@ -115,12 +115,12 @@ namespace driscord::media::detail {
             started->Start(this);
             return started;
         };
-        const auto video_toolbox = [this] {
-            const auto device = gpu_device_ ? gpu_device_() : std::nullopt;
+        const auto video_toolbox = [this](GpuDeviceRequest request) {
+            const auto device = gpu_device_ ? gpu_device_(request) : std::nullopt;
             return device && device->backend == HardwareBackend::VideoToolbox;
         };
         std::unique_ptr<SckCapture> sck;
-        if (kind == DesktopCaptureKind::Screen && video_toolbox()) {
+        if (kind == DesktopCaptureKind::Screen && video_toolbox(GpuDeviceRequest::Probe)) {
             const auto [max_width, max_height] = [this] {
                 std::scoped_lock lock(mutex_);
                 return max_resolution_;
@@ -230,7 +230,7 @@ namespace driscord::media::detail {
         const std::function<void()> cpu_probe = [&capturer] { capturer->CaptureFrame(); };
         auto deadline = std::chrono::steady_clock::now();
         do {
-            if (sck && !video_toolbox()) {
+            if (sck && !video_toolbox(GpuDeviceRequest::Snapshot)) {
                 LOG_INFO()
                     << "Screen capture: VideoToolbox encoding is off or lost; capturing with the WebRTC capturer";
                 sck.reset();

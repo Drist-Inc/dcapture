@@ -2,6 +2,7 @@
 #include "media/video/screen/video_source.hpp"
 
 #include "media/audio/system/process_win.hpp"
+#include "media/media_config.hpp"
 #include "media/video/codecs/hardware_encoding.hpp"
 #include "media/video/gpu/d3d11_device_win.hpp"
 #include "media/video/gpu/d3d11_frame_buffer_win.hpp"
@@ -18,12 +19,151 @@
 #include <objbase.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <chrono>
 #include <format>
 #include <iterator>
 #include <optional>
 #include <string_view>
 
 namespace {
+    bool screen_trace_enabled() {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE", value, static_cast<DWORD>(std::size(value))) == 1 &&
+               value[0] == L'1';
+    }
+
+    bool dxgi_screen_trace_enabled() {
+        wchar_t value[2]{};
+        return screen_trace_enabled() &&
+               GetEnvironmentVariableW(L"DRISCORD_SCREEN_TRACE_DXGI", value, static_cast<DWORD>(std::size(value))) ==
+                   1 &&
+               value[0] == L'1';
+    }
+
+    struct CaptureTiming {
+        uint64_t samples = 0;
+        double total_ms = 0;
+        double max_ms = 0;
+
+        void record(std::chrono::steady_clock::duration duration) {
+            const double milliseconds = std::chrono::duration<double, std::milli>(duration).count();
+            ++samples;
+            total_ms += milliseconds;
+            max_ms = std::max(max_ms, milliseconds);
+        }
+
+        double average_ms() const { return samples ? total_ms / samples : 0; }
+    };
+
+    struct CaptureDuration {
+        explicit CaptureDuration(CaptureTiming* sample)
+            : timing(sample)
+            , started(sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+
+        ~CaptureDuration() {
+            if (timing)
+                timing->record(std::chrono::steady_clock::now() - started);
+        }
+
+        CaptureTiming* const timing;
+        const std::chrono::steady_clock::time_point started;
+    };
+
+    struct CaptureTrace {
+        using Clock = std::chrono::steady_clock;
+
+        explicit CaptureTrace(int fps)
+            : max_fps(fps) {}
+
+        ~CaptureTrace() { report(true); }
+
+        const bool enabled = screen_trace_enabled();
+        const int max_fps;
+        Clock::time_point started = enabled ? Clock::now() : Clock::time_point{};
+        std::optional<Clock::time_point> previous_tick;
+        bool gpu = false;
+        int preview_mode = 0;
+        uint64_t ticks = 0;
+        uint64_t frames = 0;
+        uint64_t no_frame = 0;
+        uint64_t failed = 0;
+        uint64_t rejected = 0;
+        CaptureTiming gap;
+        CaptureTiming submit;
+        CaptureTiming preview;
+        CaptureTiming collect;
+        CaptureTiming idle;
+        CaptureTiming cpu_capture;
+        CaptureTiming cpu_callback;
+        CaptureTiming cpu_preview;
+
+        void on_tick(bool textures, int mode) {
+            if (!enabled)
+                return;
+            const auto now = Clock::now();
+            if (previous_tick)
+                gap.record(now - *previous_tick);
+            previous_tick = now;
+            ++ticks;
+            gpu = textures;
+            preview_mode = mode;
+        }
+
+        void report(bool force) {
+            if (!enabled || !ticks)
+                return;
+            const auto now = Clock::now();
+            if (!force && now - started < driscord::media::kScreenTraceInterval)
+                return;
+            const double seconds = std::chrono::duration<double>(now - started).count();
+            LOG_INFO() << std::format("Screen trace capture: seconds={:.2f} gpu={} max_fps={} preview_mode={} ticks={} "
+                                      "tick_gap_avg_ms={:.3f} tick_gap_max_ms={:.3f} frames={} no_frame={} failed={} "
+                                      "submit={} rejected={} submit_avg_ms={:.3f} submit_max_ms={:.3f} preview={} "
+                                      "preview_avg_ms={:.3f} preview_max_ms={:.3f} collect={} collect_avg_ms={:.3f} "
+                                      "collect_max_ms={:.3f} idle={} idle_avg_ms={:.3f} idle_max_ms={:.3f} "
+                                      "cpu_capture={} cpu_capture_avg_ms={:.3f} cpu_capture_max_ms={:.3f} "
+                                      "cpu_callback={} cpu_callback_avg_ms={:.3f} cpu_callback_max_ms={:.3f} "
+                                      "cpu_preview={} cpu_preview_avg_ms={:.3f} cpu_preview_max_ms={:.3f}",
+                                      seconds,
+                                      gpu,
+                                      max_fps,
+                                      preview_mode,
+                                      ticks,
+                                      gap.average_ms(),
+                                      gap.max_ms,
+                                      frames,
+                                      no_frame,
+                                      failed,
+                                      submit.samples,
+                                      rejected,
+                                      submit.average_ms(),
+                                      submit.max_ms,
+                                      preview.samples,
+                                      preview.average_ms(),
+                                      preview.max_ms,
+                                      collect.samples,
+                                      collect.average_ms(),
+                                      collect.max_ms,
+                                      idle.samples,
+                                      idle.average_ms(),
+                                      idle.max_ms,
+                                      cpu_capture.samples,
+                                      cpu_capture.average_ms(),
+                                      cpu_capture.max_ms,
+                                      cpu_callback.samples,
+                                      cpu_callback.average_ms(),
+                                      cpu_callback.max_ms,
+                                      cpu_preview.samples,
+                                      cpu_preview.average_ms(),
+                                      cpu_preview.max_ms);
+            started = now;
+            ticks = frames = no_frame = failed = rejected = 0;
+            gap = submit = preview = collect = idle = {};
+            cpu_capture = cpu_callback = cpu_preview = {};
+        }
+    };
+
     bool window_hidden(int64_t window_id) {
         const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(window_id));
         if (!IsWindow(window))
@@ -142,6 +282,10 @@ namespace driscord::media::detail {
                                       std::function<void(const webrtc::DesktopFrame&)> on_preview) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         options.set_prefer_cursor_embedded(false);
+        if (kind == DesktopCaptureKind::Screen && dxgi_screen_trace_enabled()) {
+            options.set_allow_directx_capturer(true);
+            window_method = WindowCaptureMethod::Gdi;
+        }
 #if defined(RTC_ENABLE_WIN_WGC)
         options.set_allow_wgc_zero_hertz(true);
 #endif
@@ -160,6 +304,10 @@ namespace driscord::media::detail {
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
         CaptureThreadContext context;
+        CaptureTrace trace(max_fps);
+        const bool dxgi_trace = kind == DesktopCaptureKind::Screen && dxgi_screen_trace_enabled();
+        if (dxgi_trace)
+            LOG_INFO() << "Screen trace: DXGI Desktop Duplication CPU diagnostic requested";
         struct WindowCaptureCallback final : webrtc::DesktopCapturer::Callback {
             enum class Fallback
             {
@@ -168,21 +316,35 @@ namespace driscord::media::detail {
                 Requested
             };
             DesktopVideoSource& source;
+            const bool trace_capturer;
+            CaptureTiming* const callback_timing;
+            std::optional<uint32_t> last_capturer;
             Fallback fallback = Fallback::Unavailable;
 
-            explicit WindowCaptureCallback(DesktopVideoSource& value)
-                : source(value) {}
+            WindowCaptureCallback(DesktopVideoSource& value, bool trace, CaptureTiming* timing)
+                : source(value)
+                , trace_capturer(trace)
+                , callback_timing(timing) {}
 
             void OnCaptureResult(webrtc::DesktopCapturer::Result result,
                                  std::unique_ptr<webrtc::DesktopFrame> frame) override {
+                CaptureDuration duration(callback_timing);
+                if (trace_capturer && result == webrtc::DesktopCapturer::Result::SUCCESS && frame) {
+                    const uint32_t id = frame->capturer_id();
+                    if (!last_capturer || *last_capturer != id) {
+                        LOG_INFO() << std::format("Screen trace: desktop capturer_id=0x{:08X}", id);
+                        last_capturer = id;
+                    }
+                }
                 if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT && fallback == Fallback::Available) {
                     fallback = Fallback::Requested;
                     return;
                 }
                 source.OnCaptureResult(result, std::move(frame));
             }
-        } callback(*this);
-        const auto on_preview = [this](const webrtc::DesktopFrame& frame) {
+        } callback(*this, dxgi_trace, trace.enabled ? &trace.cpu_callback : nullptr);
+        const auto on_preview = [this, &trace](const webrtc::DesktopFrame& frame) {
+            CaptureDuration duration(trace.enabled ? &trace.cpu_preview : nullptr);
             if (frame.data() && frame.size().width() > 1 && frame.size().height() > 1 && frame.stride() > 0)
                 publish_preview(
                     std::span<const uint8_t>(frame.data(), static_cast<size_t>(frame.stride()) * frame.size().height()),
@@ -193,12 +355,14 @@ namespace driscord::media::detail {
         };
         const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
 #if defined(RTC_ENABLE_WIN_WGC)
-            if (kind == DesktopCaptureKind::Screen ||
-                (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc))
+            if (!dxgi_trace && (kind == DesktopCaptureKind::Screen ||
+                                (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc)))
                 callback.fallback = WindowCaptureCallback::Fallback::Available;
 #endif
             auto started = make_capturer(kind,
-                                         kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc : window_method,
+                                         dxgi_trace                           ? WindowCaptureMethod::Gdi
+                                         : kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc
+                                                                              : window_method,
                                          on_preview);
             if (!started || !started->SelectSource(source_id)) {
                 return nullptr;
@@ -207,12 +371,13 @@ namespace driscord::media::detail {
             started->Start(&callback);
             return started;
         };
-        const auto hardware = gpu_device_ ? gpu_device_() : std::nullopt;
-        const auto device = hardware ? hardware->d3d : nullptr;
+        const auto hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Probe) : std::nullopt;
+        auto device = hardware ? hardware->d3d : nullptr;
         std::unique_ptr<WgcTextureCapture> textures;
-        if (choose_capture_route(device != nullptr, WgcTextureCapture::supported(), kind, window_method) ==
-            CaptureRoute::Textures) {
-            auto started = WgcTextureCapture::start(device, kind, source_id);
+        if (!dxgi_trace &&
+            choose_capture_route(device != nullptr, WgcTextureCapture::supported(), kind, window_method) ==
+                CaptureRoute::Textures) {
+            auto started = WgcTextureCapture::start(device, kind, source_id, max_fps);
             if (started) {
                 textures = std::move(*started);
                 LOG_INFO() << "Screen capture: Windows Graphics Capture into Direct3D 11 textures on " << device->name;
@@ -261,6 +426,7 @@ namespace driscord::media::detail {
         const auto queue_preview = [&](const D3d11FrameBuffer& frame, int64_t timestamp_us) {
             if (preview_failed || !preview_due(timestamp_us))
                 return;
+            CaptureDuration duration(trace.enabled ? &trace.preview : nullptr);
             const auto mode = preview_mode_.load();
             const auto reader_mode = [mode]() -> std::optional<D3d11PreviewReader::Mode> {
                 switch (mode) {
@@ -301,6 +467,8 @@ namespace driscord::media::detail {
             webrtc::scoped_refptr<D3d11FrameBuffer> frame;
             switch (textures->poll(frame)) {
                 case WgcTextureCapture::Poll::Frame:
+                    if (trace.enabled)
+                        ++trace.frames;
                     if (frame->width() <= 1 && frame->height() <= 1) {
                         hold_.on_hidden();
                         return;
@@ -309,11 +477,17 @@ namespace driscord::media::detail {
                     hold_.on_live(now);
                     {
                         const auto timestamp_us = webrtc::TimeMicros();
-                        (void) submit_native(frame, timestamp_us);
+                        {
+                            CaptureDuration duration(trace.enabled ? &trace.submit : nullptr);
+                            if (!submit_native(frame, timestamp_us) && trace.enabled)
+                                ++trace.rejected;
+                        }
                         queue_preview(*frame, timestamp_us);
                     }
                     return;
                 case WgcTextureCapture::Poll::NoFrame:
+                    if (trace.enabled)
+                        ++trace.no_frame;
                     if (!latest_native_frame) {
                         hold_.on_unavailable(now);
                         return;
@@ -323,23 +497,56 @@ namespace driscord::media::detail {
                         const auto timestamp_us = webrtc::TimeMicros();
                         if (!preview_reader && !preview_failed && preview_mode_ != PreviewMode::Disabled)
                             queue_preview(*latest_native_frame, timestamp_us);
-                        repeat_idle_frame(timestamp_us, latest_native_frame);
+                        {
+                            CaptureDuration duration(trace.enabled ? &trace.idle : nullptr);
+                            repeat_idle_frame(timestamp_us, latest_native_frame);
+                        }
                     }
                     return;
                 case WgcTextureCapture::Poll::Failed:
+                    if (trace.enabled)
+                        ++trace.failed;
                     textures.reset();
                     latest_native_frame = nullptr;
                     return;
             }
             LOG_ERROR() << "texture_probe: no result";
         };
-        const std::function<void()> cpu_probe = [&] { capturer->CaptureFrame(); };
+        const std::function<void()> cpu_probe = [&] {
+            CaptureDuration duration(trace.enabled ? &trace.cpu_capture : nullptr);
+            capturer->CaptureFrame();
+        };
         auto deadline = std::chrono::steady_clock::now();
         do {
-            if (textures && (!gpu_device_ || !gpu_device_())) {
+            trace.on_tick(textures != nullptr, static_cast<int>(preview_mode_.load()));
+            const auto current_hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Snapshot) : std::nullopt;
+            const auto current_device = current_hardware ? current_hardware->d3d : nullptr;
+            if (textures && !current_device) {
                 LOG_INFO() << "Screen capture: hardware video encoding is off or lost; capturing on the CPU";
                 textures.reset();
                 latest_native_frame = nullptr;
+            }
+            if (!textures && current_device && current_device != device) {
+                // Try each fresh hardware snapshot once. Existing frames and encoders
+                // retain the old device until their own work has finished.
+                device = current_device;
+                if (!dxgi_trace && choose_capture_route(true, WgcTextureCapture::supported(), kind, window_method) ==
+                                       CaptureRoute::Textures) {
+                    auto started = WgcTextureCapture::start(device, kind, source_id, max_fps);
+                    if (started) {
+                        textures = std::move(*started);
+                        capturer.reset();
+                        latest_native_frame = nullptr;
+                        preview_reader.reset();
+                        preview_failed = false;
+                        gpu_preview_failed = false;
+                        LOG_INFO() << "Screen capture: hardware device recovered; Windows Graphics Capture into "
+                                      "Direct3D 11 textures on "
+                                   << device->name;
+                    } else {
+                        LOG_WARNING() << "Screen capture: recovered GPU capture is unavailable, " << started.error();
+                    }
+                }
             }
             const bool hidden = kind == DesktopCaptureKind::Window && window_hidden(source_id);
             const uint64_t refresh_generation = preview_refresh_generation_;
@@ -353,6 +560,7 @@ namespace driscord::media::detail {
                 preview_reader.reset();
                 preview_failed = false;
             } else if (preview_reader) {
+                CaptureDuration duration(trace.enabled ? &trace.collect : nullptr);
                 complete_preview(preview_reader->collect());
             }
             if (!textures && !capturer) {
@@ -376,7 +584,9 @@ namespace driscord::media::detail {
                     capturer->Start(&callback);
                 }
             }
-            if (!capture_tick(textures ? texture_probe : cpu_probe, hidden, max_fps, deadline)) {
+            const bool running = capture_tick(textures ? texture_probe : cpu_probe, hidden, max_fps, deadline);
+            trace.report(false);
+            if (!running) {
                 break;
             }
         } while (true);

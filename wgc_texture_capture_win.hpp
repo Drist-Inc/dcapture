@@ -23,7 +23,7 @@ namespace driscord::media::detail {
 
         [[nodiscard]] static bool supported();
         [[nodiscard]] static std::expected<std::unique_ptr<WgcTextureCapture>, std::string>
-        start(std::shared_ptr<D3dDevice> d3d, DesktopCaptureKind kind, int64_t source_id);
+        start(std::shared_ptr<D3dDevice> d3d, DesktopCaptureKind kind, int64_t source_id, int max_fps);
 
         ~WgcTextureCapture();
         WgcTextureCapture(const WgcTextureCapture&) = delete;

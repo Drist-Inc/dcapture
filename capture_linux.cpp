@@ -292,15 +292,16 @@ namespace driscord::media::detail {
         std::function<bool(std::chrono::steady_clock::time_point)> wait_for_frame;
 #if defined(WEBRTC_USE_PIPEWIRE)
         CaptureThreadContext context;
-        const auto nvenc_device = [this]() -> std::optional<HardwareDevice> {
-            auto device = gpu_device_ ? gpu_device_() : std::nullopt;
+        const auto nvenc_device = [this](GpuDeviceRequest request) -> std::optional<HardwareDevice> {
+            auto device = gpu_device_ ? gpu_device_(request) : std::nullopt;
             if (device && device->backend != HardwareBackend::Nvenc)
                 return std::nullopt;
             return device;
         };
         std::unique_ptr<PipeWireGpuCapture> gpu;
         int64_t gpu_adapter = 0;
-        if (const auto device = kind == DesktopCaptureKind::Portal ? nvenc_device() : std::nullopt) {
+        if (const auto device =
+                kind == DesktopCaptureKind::Portal ? nvenc_device(GpuDeviceRequest::Probe) : std::nullopt) {
             const auto driver = load_cuda_driver();
             auto converter = cuda_converter(driver, device->device.ordinal);
             if (converter) {
@@ -447,7 +448,7 @@ namespace driscord::media::detail {
         do {
 #if defined(WEBRTC_USE_PIPEWIRE)
             context.dispatch_pending();
-            if (gpu && gpu->active() && !nvenc_device()) {
+            if (gpu && gpu->active() && !nvenc_device(GpuDeviceRequest::Snapshot)) {
                 LOG_INFO() << "Screen capture: hardware video encoding is off or lost; capturing on the CPU";
                 gpu->disable();
                 latest_native_frame = nullptr;

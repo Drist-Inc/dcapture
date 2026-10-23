@@ -2,11 +2,14 @@
 
 #include "config.hpp"
 
+#include <span>
 #include <vector>
 
 namespace driscord::media {
 
     [[nodiscard]] std::vector<stream_defaults::ScreenResolution> fitting_screen_resolutions(int width, int height);
+    [[nodiscard]] std::span<const int> screen_frame_rates(int width, int height);
+    [[nodiscard]] int normalized_screen_fps(int width, int height, int fps);
 
     class SharingState final {
     public:

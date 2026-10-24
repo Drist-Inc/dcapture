@@ -66,6 +66,15 @@ namespace driscord::media::detail {
 
     std::optional<bool> DesktopVideoSource::needs_denoising() const { return false; }
 
+    bool DesktopVideoSource::GetStats(Stats* stats) {
+        std::scoped_lock lock(mutex_);
+        if (!stats || input_size_.first < 2 || input_size_.second < 2)
+            return false;
+        stats->input_width = input_size_.first;
+        stats->input_height = input_size_.second;
+        return true;
+    }
+
     void DesktopVideoSource::RequestRefreshFrame() {
         // Publish only from the capture thread, never from WebRTC's requesting thread.
         refresh_requested_.store(true, std::memory_order_relaxed);
@@ -102,6 +111,10 @@ namespace driscord::media::detail {
         const auto fitted = max_width > 0 && max_height > 0 ? fit_within(width, height, max_width, max_height)
                                                             : FrameSize{width, height};
         const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
+        {
+            std::scoped_lock lock(mutex_);
+            input_size_ = {fitted.width, fitted.height};
+        }
         if (!adaptation) {
             return false;
         }
@@ -159,6 +172,10 @@ namespace driscord::media::detail {
                                 ? fit_within(frame->width(), frame->height(), max_width, max_height)
                                 : FrameSize{frame->width(), frame->height()};
         const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
+        {
+            std::scoped_lock lock(mutex_);
+            input_size_ = {fitted.width, fitted.height};
+        }
         if (!adaptation) {
             return false;
         }
@@ -579,6 +596,7 @@ namespace driscord::media::detail {
             old.join();
         }
         std::scoped_lock lock(mutex_);
+        input_size_ = {0, 0};
         max_resolution_ = {0, 0};
         held_frame_ = nullptr;
         held_source_size_ = {0, 0};

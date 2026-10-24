@@ -62,6 +62,7 @@ namespace driscord::media {
         void shutdown();
 
         uint64_t request_start(SharingRequest request);
+        uint64_t request_update(SharingRequest request);
         void request_stop();
         void set_local_preview_enabled(bool enabled, bool full_resolution = false);
         void set_remote_preview_enabled(bool enabled);
@@ -72,6 +73,7 @@ namespace driscord::media {
         [[nodiscard]] bool paused() const;
         [[nodiscard]] bool local_preview_enabled() const;
         [[nodiscard]] std::optional<CaptureSelection> selection() const;
+        [[nodiscard]] std::optional<SharingRequest> active_request() const;
         [[nodiscard]] WindowCaptureMethod window_capture_method() const;
         void set_window_capture_method(WindowCaptureMethod method);
         [[nodiscard]] int default_fps() const;
@@ -82,8 +84,9 @@ namespace driscord::media {
         [[nodiscard]] const ScreenCapture& capture() const;
 
     private:
-        void answer_start(uint64_t request, const SharingRequest& sharing);
-        [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request);
+        void answer_start(uint64_t request, const SharingRequest& sharing, bool update);
+        [[nodiscard]] StartResult start(uint64_t id, const SharingRequest& request, bool update);
+        void notify_changed(SharingState::State state);
         void stop();
         void stop_after_capture_ended();
         void answer_thumbnail(CaptureSelection selection,
@@ -97,11 +100,15 @@ namespace driscord::media {
 
         mutable std::mutex mutex_;
         StartRequests requests_;
+        uint64_t stop_request_ = 0;
         uint64_t targets_generation_ = 0;
         SharingState state_;
-        CaptureSelection selection_;
+        std::optional<SharingRequest> active_request_;
+        std::optional<AudioCaptureTarget> audio_target_;
+        std::atomic<uint64_t> audio_request_{0};
         std::unique_ptr<SystemAudioCapture> system_audio_;
         WindowCaptureMethod window_capture_method_ = kDefaultWindowCaptureMethod;
+        WindowCaptureMethod active_window_capture_method_ = kDefaultWindowCaptureMethod;
         int max_height_ = 0;
         int max_fps_ = 0;
         int default_fps_ = kDefaultScreenFps;

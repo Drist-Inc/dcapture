@@ -109,6 +109,7 @@ namespace driscord::media::detail {
 
         bool is_screencast() const override;
         std::optional<bool> needs_denoising() const override;
+        bool GetStats(Stats* stats) override;
         void RequestRefreshFrame() override;
 
     private:
@@ -171,6 +172,7 @@ namespace driscord::media::detail {
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::atomic<int> max_fps_;
+        std::pair<int, int> input_size_{0, 0};
         std::pair<int, int> max_resolution_{0, 0};
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame_;
         std::pair<int, int> held_source_size_{0, 0};

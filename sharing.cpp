@@ -44,6 +44,10 @@ namespace driscord::media {
             LOG_ERROR() << "Screen share: unknown audio choice " << static_cast<int>(request.audio);
             return std::nullopt;
         }
+
+        bool same_audio(const std::optional<AudioCaptureTarget>& left, const std::optional<AudioCaptureTarget>& right) {
+            return (!left && !right) || (left && right && left->scope == right->scope && left->id == right->id);
+        }
     } // namespace
 
     ScreenSharing::ScreenSharing(WebRtcRuntime& runtime, Callbacks callbacks)
@@ -60,11 +64,7 @@ namespace driscord::media {
                                    }
                                    std::scoped_lock lock(mutex_);
                                    if (state_.follow_capture(paused)) {
-                                       worker_.schedule([this, state = state_.state()] {
-                                           if (callbacks_.on_changed) {
-                                               callbacks_.on_changed(state);
-                                           }
-                                       });
+                                       worker_.schedule([this, state = state_.state()] { notify_changed(state); });
                                    }
                                });
                            },
@@ -92,6 +92,9 @@ namespace driscord::media {
         {
             std::scoped_lock lock(mutex_);
             system_audio = std::move(system_audio_);
+            audio_request_ = 0;
+            active_request_.reset();
+            audio_target_.reset();
             (void) state_.stop();
         }
         capture_.stop();
@@ -125,13 +128,21 @@ namespace driscord::media {
         std::scoped_lock lock(mutex_);
         request = limited_sharing_request(std::move(request), max_height_, max_fps_);
         const auto id = requests_.request();
-        worker_.schedule([this, id, request = std::move(request)] { answer_start(id, request); });
+        worker_.schedule([this, id, request = std::move(request)] { answer_start(id, request, false); });
+        return id;
+    }
+
+    uint64_t ScreenSharing::request_update(SharingRequest request) {
+        std::scoped_lock lock(mutex_);
+        request = limited_sharing_request(std::move(request), max_height_, max_fps_);
+        const auto id = requests_.request();
+        worker_.schedule([this, id, request = std::move(request)] { answer_start(id, request, true); });
         return id;
     }
 
     void ScreenSharing::request_stop() {
         std::scoped_lock lock(mutex_);
-        (void) requests_.request();
+        stop_request_ = requests_.request();
         worker_.schedule([this] { stop(); });
     }
 
@@ -247,13 +258,13 @@ namespace driscord::media {
             callbacks_.on_thumbnail(selection, std::move(thumbnail));
     }
 
-    void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing) {
+    void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing, bool update) {
         bool overtaken = false;
         {
             std::scoped_lock lock(mutex_);
             overtaken = requests_.overtaken(request);
         }
-        const auto result = overtaken ? StartResult::Overtaken : start(request, sharing);
+        const auto result = overtaken ? StartResult::Overtaken : start(request, sharing, update);
         if (result != StartResult::Started) {
             LOG_INFO() << "Screen share: start " << request << " " << to_string(result);
         }
@@ -265,15 +276,20 @@ namespace driscord::media {
         });
     }
 
-    StartResult ScreenSharing::start(uint64_t id, const SharingRequest& request) {
+    StartResult ScreenSharing::start(uint64_t id, const SharingRequest& request, bool update) {
         WindowCaptureMethod method = kDefaultWindowCaptureMethod;
+        WindowCaptureMethod previous_method = kDefaultWindowCaptureMethod;
+        std::optional<SharingRequest> previous;
+        std::optional<AudioCaptureTarget> previous_audio;
         {
             std::scoped_lock lock(mutex_);
-            if (state_.active()) {
-                LOG_WARNING() << "Screen share: asked to start while one is on";
+            if (state_.active() != update) {
                 return StartResult::Failed;
             }
             method = window_capture_method_;
+            previous_method = active_window_capture_method_;
+            previous = active_request_;
+            previous_audio = audio_target_;
         }
         const bool ready = callbacks_.ready && callbacks_.ready();
         {
@@ -285,48 +301,105 @@ namespace driscord::media {
         if (!ready) {
             return StartResult::NoSession;
         }
-        if (!capture_.start(request.selection.kind,
-                            request.selection.id,
-                            request.fps,
-                            request.max_width,
-                            request.max_height,
-                            method)) {
-            return StartResult::Failed;
-        }
-        std::unique_ptr<SystemAudioCapture> system_audio;
-        if (const auto audio = requested_audio(request)) {
-            system_audio = SystemAudioCapture::create();
-            if (system_audio && !system_audio->start(audio->scope, audio->id, [this](std::span<const int16_t> frame) {
-                    runtime_.submit_system_audio_10ms(frame);
-                })) {
-                LOG_WARNING() << "Screen share: the chosen sound cannot be captured, so the share goes without it";
-                system_audio.reset();
+        const auto capture = [this](const SharingRequest& value, WindowCaptureMethod method) {
+            return capture_
+                .start(value.selection.kind, value.selection.id, value.fps, value.max_width, value.max_height, method);
+        };
+        const auto restore = [this, id, &capture, &previous, previous_method] {
+            bool stopping = false;
+            {
+                std::scoped_lock lock(mutex_);
+                stopping = stop_request_ > id;
             }
+            if (stopping || !previous) {
+                capture_.stop();
+            } else if (!capture(*previous, previous_method)) {
+                LOG_WARNING() << "Screen share: cannot restore the previous capture";
+                stop();
+            } else {
+                std::scoped_lock lock(mutex_);
+                state_.start(system_audio_ != nullptr, capture_.paused());
+                worker_.schedule([this, state = state_.state()] { notify_changed(state); });
+            }
+        };
+        if (!capture(request, method)) {
+            restore();
+            std::scoped_lock lock(mutex_);
+            return requests_.overtaken(id) ? StartResult::Overtaken : StartResult::Failed;
         }
-        const bool with_audio = system_audio != nullptr;
         bool overtaken = false;
         {
             std::scoped_lock lock(mutex_);
             overtaken = requests_.overtaken(id);
+        }
+        if (overtaken) {
+            restore();
+            return StartResult::Overtaken;
+        }
+        auto audio = requested_audio(request);
+        const bool replace_audio = !same_audio(audio, previous_audio);
+        bool own_audio_excluded = false;
+        std::unique_ptr<SystemAudioCapture> system_audio;
+        if (replace_audio && audio) {
+            system_audio = SystemAudioCapture::create();
+            if (system_audio &&
+                !system_audio->start(audio->scope, audio->id, [this, id](std::span<const int16_t> frame) {
+                    if (audio_request_.load() == id)
+                        runtime_.submit_system_audio_10ms(frame);
+                })) {
+                own_audio_excluded = request.audio == ShareAudio::Source &&
+                                     request.selection.kind == DesktopCaptureKind::Window &&
+                                     system_audio->own_audio_excluded();
+                if (!own_audio_excluded)
+                    LOG_WARNING() << "Screen share: the chosen sound cannot be captured, so the share goes without it";
+                system_audio.reset();
+            }
+            if (!system_audio)
+                audio.reset();
+        }
+        const bool with_audio = audio.has_value();
+        std::unique_ptr<SystemAudioCapture> previous_system_audio;
+        {
+            std::scoped_lock lock(mutex_);
+            overtaken = requests_.overtaken(id);
             if (!overtaken) {
-                system_audio_ = std::move(system_audio);
+                if (replace_audio) {
+                    audio_request_ = with_audio ? id : 0;
+                    previous_system_audio = std::move(system_audio_);
+                    system_audio_ = std::move(system_audio);
+                }
+                audio_target_ = std::move(audio);
                 state_.start(with_audio, capture_.paused());
-                selection_ = request.selection;
-                worker_.schedule([this, state = state_.state()] {
-                    if (callbacks_.on_changed) {
-                        callbacks_.on_changed(state);
-                    }
-                });
+                active_request_ = request;
+                active_window_capture_method_ = method;
+                if (!with_audio) {
+                    active_request_->audio = ShareAudio::Off;
+                    active_request_->audio_target = {};
+                }
+                worker_.schedule([this, state = state_.state()] { notify_changed(state); });
             }
         }
         if (overtaken) {
-            capture_.stop();
             if (system_audio) {
                 system_audio->stop();
             }
+            restore();
             return StartResult::Overtaken;
         }
-        return with_audio || request.audio == ShareAudio::Off ? StartResult::Started : StartResult::StartedWithoutAudio;
+        if (previous_system_audio)
+            previous_system_audio->stop();
+        return with_audio || request.audio == ShareAudio::Off || own_audio_excluded ? StartResult::Started
+                                                                                    : StartResult::StartedWithoutAudio;
+    }
+
+    void ScreenSharing::notify_changed(SharingState::State state) {
+        {
+            std::scoped_lock lock(mutex_);
+            if (state_.state() != state)
+                return;
+        }
+        if (callbacks_.on_changed)
+            callbacks_.on_changed(state);
     }
 
     void ScreenSharing::stop() {
@@ -335,6 +408,9 @@ namespace driscord::media {
         {
             std::scoped_lock lock(mutex_);
             system_audio = std::move(system_audio_);
+            audio_request_ = 0;
+            active_request_.reset();
+            audio_target_.reset();
             was_sharing = state_.stop();
         }
         if (was_sharing && callbacks_.on_changed) {
@@ -366,7 +442,12 @@ namespace driscord::media {
 
     std::optional<CaptureSelection> ScreenSharing::selection() const {
         std::scoped_lock lock(mutex_);
-        return state_.active() ? std::optional{selection_} : std::nullopt;
+        return active_request_ ? std::optional{active_request_->selection} : std::nullopt;
+    }
+
+    std::optional<SharingRequest> ScreenSharing::active_request() const {
+        std::scoped_lock lock(mutex_);
+        return active_request_;
     }
 
     WindowCaptureMethod ScreenSharing::window_capture_method() const {

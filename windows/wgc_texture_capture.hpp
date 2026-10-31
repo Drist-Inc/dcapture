@@ -1,6 +1,6 @@
 #pragma once
 
-#include "media/video/gpu/d3d11_frame_buffer_win.hpp"
+#include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
 #include "media/video/screen/capture.hpp"
 
 #include "api/scoped_refptr.h"

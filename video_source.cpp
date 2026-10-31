@@ -40,6 +40,7 @@ namespace {
 #endif
 
 namespace driscord::media::detail {
+    using Clock = utils::MetricsClock;
 
     DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
                                            EndedCallback on_capture_ended,
@@ -68,10 +69,10 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::GetStats(Stats* stats) {
         std::scoped_lock lock(mutex_);
-        if (!stats || input_size_.first < 2 || input_size_.second < 2)
+        if (!stats || frame_.input_size.first < 2 || frame_.input_size.second < 2)
             return false;
-        stats->input_width = input_size_.first;
-        stats->input_height = input_size_.second;
+        stats->input_width = frame_.input_size.first;
+        stats->input_height = frame_.input_size.second;
         return true;
     }
 
@@ -105,7 +106,7 @@ namespace driscord::media::detail {
         std::pair<int, int> limits;
         {
             std::scoped_lock lock(mutex_);
-            limits = max_resolution_;
+            limits = frame_.max_resolution;
         }
         const auto [max_width, max_height] = limits;
         const auto fitted = max_width > 0 && max_height > 0 ? fit_within(width, height, max_width, max_height)
@@ -113,7 +114,7 @@ namespace driscord::media::detail {
         const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
         {
             std::scoped_lock lock(mutex_);
-            input_size_ = {fitted.width, fitted.height};
+            frame_.input_size = {fitted.width, fitted.height};
         }
         if (!adaptation) {
             return false;
@@ -151,8 +152,8 @@ namespace driscord::media::detail {
         }
         {
             std::scoped_lock lock(mutex_);
-            held_frame_ = input;
-            held_source_size_ = {width, height};
+            frame_.held_frame = input;
+            frame_.held_source_size = {width, height};
         }
         return publish_screen_frame(input, *adaptation, timestamp_us);
     }
@@ -165,7 +166,7 @@ namespace driscord::media::detail {
         std::pair<int, int> limits;
         {
             std::scoped_lock lock(mutex_);
-            limits = max_resolution_;
+            limits = frame_.max_resolution;
         }
         const auto [max_width, max_height] = limits;
         const auto fitted = max_width > 0 && max_height > 0
@@ -174,7 +175,7 @@ namespace driscord::media::detail {
         const auto adaptation = adapt_frame(fitted.width, fitted.height, timestamp_us);
         {
             std::scoped_lock lock(mutex_);
-            input_size_ = {fitted.width, fitted.height};
+            frame_.input_size = {fitted.width, fitted.height};
         }
         if (!adaptation) {
             return false;
@@ -188,8 +189,8 @@ namespace driscord::media::detail {
         }
         {
             std::scoped_lock lock(mutex_);
-            held_frame_ = input;
-            held_source_size_ = {frame->width(), frame->height()};
+            frame_.held_frame = input;
+            frame_.held_source_size = {frame->width(), frame->height()};
         }
         return publish_screen_frame(input, *adaptation, timestamp_us);
     }
@@ -268,17 +269,17 @@ namespace driscord::media::detail {
         if (fps <= 0)
             return false;
         const auto interval_us = 1'000'000 / fps;
-        if (!preview_deadline_us_ || preview_deadline_fps_ != fps)
-            preview_deadline_us_ =
-                last_preview_timestamp_us_ ? *last_preview_timestamp_us_ + interval_us : timestamp_us;
-        preview_deadline_fps_ = fps;
+        if (!preview_runtime_.deadline_us || preview_runtime_.deadline_fps != fps)
+            preview_runtime_.deadline_us =
+                preview_runtime_.last_timestamp_us ? *preview_runtime_.last_timestamp_us + interval_us : timestamp_us;
+        preview_runtime_.deadline_fps = fps;
         constexpr auto tolerance_us =
             std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
-        if (timestamp_us < *preview_deadline_us_ - tolerance_us)
+        if (timestamp_us < *preview_runtime_.deadline_us - tolerance_us)
             return false;
-        const auto missed = std::max<int64_t>(0, (timestamp_us - *preview_deadline_us_) / interval_us);
-        *preview_deadline_us_ += (missed + 1) * interval_us;
-        last_preview_timestamp_us_ = timestamp_us;
+        const auto missed = std::max<int64_t>(0, (timestamp_us - *preview_runtime_.deadline_us) / interval_us);
+        *preview_runtime_.deadline_us += (missed + 1) * interval_us;
+        preview_runtime_.last_timestamp_us = timestamp_us;
         return true;
     }
 
@@ -314,20 +315,22 @@ namespace driscord::media::detail {
                             row_bytes);
             }
         }
-        publish_preview(BgraVideoFrameView{.data = pixels->data(),
-                                           .stride = row_bytes,
-                                           .width = size.width,
-                                           .height = size.height,
-                                           .timestamp_us = timestamp_us,
-                                           .keep_alive = pixels});
+        publish_preview(BgraVideoFrameView{
+            .data = pixels->data(),
+            .stride = row_bytes,
+            .width = size.width,
+            .height = size.height,
+            .timestamp_us = timestamp_us,
+            .keep_alive = pixels,
+        });
     }
 
     DesktopVideoSource::PreviewPixels DesktopVideoSource::acquire_preview_pixels(size_t size) {
-        for (auto& slot : preview_pool_) {
+        for (auto& slot : preview_runtime_.pool) {
             if (slot && slot.use_count() == 1 && slot->size() == size)
                 return slot;
         }
-        for (auto& slot : preview_pool_) {
+        for (auto& slot : preview_runtime_.pool) {
             if (!slot || slot.use_count() == 1) {
                 slot = std::make_shared<std::vector<uint8_t>>(size);
                 return slot;
@@ -350,7 +353,7 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::matches_held_source(int width, int height) {
         std::scoped_lock lock(mutex_);
-        return held_frame_ && held_source_size_ == std::pair{width, height};
+        return frame_.held_frame && frame_.held_source_size == std::pair{width, height};
     }
 
     bool DesktopVideoSource::publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -363,7 +366,7 @@ namespace driscord::media::detail {
             return false;
         }
         std::scoped_lock lock(mutex_);
-        heartbeat_.on_frame(CaptureHeartbeat::Clock::now());
+        frame_.heartbeat.on_frame(CaptureHeartbeat::Clock::now());
         return true;
     }
 
@@ -371,7 +374,7 @@ namespace driscord::media::detail {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held;
         {
             std::scoped_lock lock(mutex_);
-            held = held_frame_;
+            held = frame_.held_frame;
         }
         if (!held) {
             return false;
@@ -386,10 +389,10 @@ namespace driscord::media::detail {
                                                const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native) {
         {
             std::scoped_lock lock(mutex_);
-            if ((!latest_native && !held_frame_) ||
-                !heartbeat_.should_repeat(CaptureHeartbeat::Clock::now(),
-                                          std::chrono::microseconds(1'000'000 / max_fps_.load()),
-                                          refresh_requested_.load(std::memory_order_relaxed)))
+            if ((!latest_native && !frame_.held_frame) ||
+                !frame_.heartbeat.should_repeat(CaptureHeartbeat::Clock::now(),
+                                                std::chrono::microseconds(1'000'000 / max_fps_.load()),
+                                                refresh_requested_.load(std::memory_order_relaxed)))
                 return;
         }
         // Adaptation can reject the newest WGC frame while every sender layer is off.
@@ -514,8 +517,8 @@ namespace driscord::media::detail {
         auto ready_result = ready->get_future();
         {
             std::scoped_lock lock(mutex_);
-            max_resolution_ = {max_width, max_height};
-            heartbeat_ = CaptureHeartbeat{};
+            frame_.max_resolution = {max_width, max_height};
+            frame_.heartbeat = CaptureHeartbeat{};
             capture_thread_ = std::thread([this, kind, native_id = *native_id, max_fps, window_method, ready]() {
                 bool ready_signaled = false;
                 auto signal_ready = [&ready, &ready_signaled](bool value) {
@@ -543,12 +546,11 @@ namespace driscord::media::detail {
     }
 #endif
 
-    bool
-    DesktopVideoSource::capture_tick(const std::function<void()>& probe,
-                                     bool hidden,
-                                     int max_fps,
-                                     std::chrono::steady_clock::time_point& deadline,
-                                     const std::function<bool(std::chrono::steady_clock::time_point)>& wait_for_frame) {
+    bool DesktopVideoSource::capture_tick(const std::function<void()>& probe,
+                                          bool hidden,
+                                          int max_fps,
+                                          Clock::time_point& deadline,
+                                          const std::function<bool(Clock::time_point)>& wait_for_frame) {
         if (capture_state_ != CaptureState::Running && capture_state_ != CaptureState::Paused) {
             return false;
         }
@@ -569,12 +571,11 @@ namespace driscord::media::detail {
             on_capture_paused_) {
             on_capture_paused_(paused);
         }
-        deadline =
-            std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), std::chrono::steady_clock::now());
+        deadline = std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), Clock::now());
         if (wait_for_frame && !paused) {
             // Follow frame arrival; idle/paused capture keeps its periodic probes.
             if (wait_for_frame(deadline))
-                deadline = std::chrono::steady_clock::now();
+                deadline = Clock::now();
         } else {
             wait_until(deadline);
         }
@@ -596,20 +597,35 @@ namespace driscord::media::detail {
             old.join();
         }
         std::scoped_lock lock(mutex_);
-        input_size_ = {0, 0};
-        max_resolution_ = {0, 0};
-        held_frame_ = nullptr;
-        held_source_size_ = {0, 0};
-        last_preview_timestamp_us_.reset();
-        preview_deadline_us_.reset();
-        preview_deadline_fps_ = 0;
-        heartbeat_ = CaptureHeartbeat{};
+        capture_metrics_ = {};
+        frame_ = {};
+
+        preview_runtime_.last_timestamp_us.reset();
+        preview_runtime_.deadline_us.reset();
+        preview_runtime_.deadline_fps = 0;
+
         refresh_requested_.store(false, std::memory_order_relaxed);
     }
 
-    std::optional<CaptureMetrics> DesktopVideoSource::capture_metrics(bool reset) {
-        std::scoped_lock lock(mutex_);
-        return capture_metrics_ ? capture_metrics_(reset) : std::nullopt;
+    void DesktopVideoSource::begin_capture_metrics() {
+        std::function<std::optional<CaptureMetrics>(bool)> metrics;
+        {
+            std::scoped_lock lock(mutex_);
+            metrics = capture_metrics_;
+        }
+
+        if (metrics)
+            (void) metrics(true);
+    }
+
+    std::optional<CaptureMetrics> DesktopVideoSource::finish_capture_metrics() {
+        std::function<std::optional<CaptureMetrics>(bool)> metrics;
+        {
+            std::scoped_lock lock(mutex_);
+            metrics = capture_metrics_;
+        }
+
+        return metrics ? metrics(false) : std::nullopt;
     }
 
     int DesktopVideoSource::max_fps() const noexcept { return max_fps_.load(); }

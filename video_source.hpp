@@ -3,6 +3,8 @@
 #include "media/video/gpu/frame_geometry.hpp"
 #include "media/video/screen/capture.hpp"
 #include "media/video/screen/capture_hold.hpp"
+#include "media/video/screen/capture_routes.hpp"
+#include "utils/metrics.hpp"
 
 #include "api/media_stream_interface.h"
 #include "api/video/i420_buffer.h"
@@ -105,7 +107,8 @@ namespace driscord::media::detail {
         [[nodiscard]] bool capture_failed() const noexcept;
         [[nodiscard]] bool capture_paused() const noexcept;
         [[nodiscard]] int max_fps() const noexcept;
-        [[nodiscard]] std::optional<CaptureMetrics> capture_metrics(bool reset = false);
+        void begin_capture_metrics();
+        [[nodiscard]] std::optional<CaptureMetrics> finish_capture_metrics();
 
         bool is_screencast() const override;
         std::optional<bool> needs_denoising() const override;
@@ -131,12 +134,12 @@ namespace driscord::media::detail {
                          WindowCaptureMethod window_method,
                          const std::function<void(bool)>& ready);
 #endif
-        static void wait_until(std::chrono::steady_clock::time_point deadline);
+        static void wait_until(utils::MetricsClock::time_point deadline);
         bool capture_tick(const std::function<void()>& probe,
                           bool hidden,
                           int max_fps,
-                          std::chrono::steady_clock::time_point& deadline,
-                          const std::function<bool(std::chrono::steady_clock::time_point)>& wait_for_frame = {});
+                          utils::MetricsClock::time_point& deadline,
+                          const std::function<bool(utils::MetricsClock::time_point)>& wait_for_frame = {});
         void report_error(std::string message) const;
         bool repeat_held_frame(int64_t timestamp_us);
         bool publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -152,32 +155,44 @@ namespace driscord::media::detail {
         using PreviewPixels = std::shared_ptr<std::vector<uint8_t>>;
         PreviewPixels acquire_preview_pixels(size_t size);
 
+        struct PreviewRuntime {
+            std::optional<int64_t> last_timestamp_us;
+            std::optional<int64_t> deadline_us;
+            int deadline_fps = 0;
+            std::array<PreviewPixels, 3> pool;
+        };
+
+        struct FrameState {
+            std::pair<int, int> input_size{0, 0};
+            std::pair<int, int> max_resolution{0, 0};
+            webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame;
+            std::pair<int, int> held_source_size{0, 0};
+            CaptureHeartbeat heartbeat;
+        };
+
         const ErrorCallback on_error_;
         const EndedCallback on_capture_ended_;
         const PausedCallback on_capture_paused_;
         const GpuDeviceProvider gpu_device_;
         const AdapterProvider render_adapter_;
         const PreviewCallback on_preview_;
+
         std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
         std::atomic<uint64_t> preview_refresh_generation_{0};
-        std::optional<int64_t> last_preview_timestamp_us_;
-        std::optional<int64_t> preview_deadline_us_;
-        int preview_deadline_fps_ = 0;
+        PreviewRuntime preview_runtime_;
+
         std::mutex mutex_;
-        std::function<std::optional<CaptureMetrics>(bool)> capture_metrics_;
-        std::vector<uint8_t> scaled_bgra_;
-        std::array<PreviewPixels, 3> preview_pool_;
         LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;
         bool remote_preview_enabled_ = false;
+        std::function<std::optional<CaptureMetrics>(bool)> capture_metrics_;
+        FrameState frame_;
+
+        std::vector<uint8_t> scaled_bgra_;
+        CaptureHold hold_{CaptureHold::Clock::now()};
+
         std::thread capture_thread_;
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::atomic<int> max_fps_;
-        std::pair<int, int> input_size_{0, 0};
-        std::pair<int, int> max_resolution_{0, 0};
-        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame_;
-        std::pair<int, int> held_source_size_{0, 0};
-        CaptureHold hold_{CaptureHold::Clock::now()};
-        CaptureHeartbeat heartbeat_;
         std::atomic<bool> refresh_requested_{false};
     };
 

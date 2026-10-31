@@ -2,6 +2,7 @@
 
 #include "media/media_config.hpp"
 #include "media/stats.hpp"
+#include "utils/metrics.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -18,7 +19,7 @@ namespace driscord::media {
 
     class ScreenStatsTracker final {
     public:
-        using TimePoint = std::chrono::steady_clock::time_point;
+        using TimePoint = utils::MetricsClock::time_point;
 
         static constexpr auto kStaleAfter = kScreenStatsStale;
 
@@ -28,15 +29,15 @@ namespace driscord::media {
         void reset_session();
 
         [[nodiscard]] ScreenStreamStats poll(std::string_view peer_id,
-                                             TimePoint now = std::chrono::steady_clock::now()) const;
+                                             TimePoint now = utils::MetricsClock::now()) const;
         void consume(const SessionStats& stats,
                      const Bindings& bindings,
                      const Peers& watched,
-                     TimePoint now = std::chrono::steady_clock::now());
+                     TimePoint now = utils::MetricsClock::now());
         void consume_published(const SessionStats& stats,
                                const std::string& self,
                                const Bindings& published,
-                               TimePoint now = std::chrono::steady_clock::now());
+                               TimePoint now = utils::MetricsClock::now());
 
     private:
         struct Cache {

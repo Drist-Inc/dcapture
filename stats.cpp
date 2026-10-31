@@ -2,6 +2,7 @@
 
 #include "utils/log.hpp"
 #include "utils/match.hpp"
+#include "utils/metrics.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -215,7 +216,7 @@ namespace driscord::media {
             cache = Cache{};
         if (cache.sampled_at && now <= *cache.sampled_at)
             return;
-        const double seconds = cache.sampled_at ? std::chrono::duration<double>(now - *cache.sampled_at).count() : 0.0;
+        const double seconds = cache.sampled_at ? utils::seconds(now - *cache.sampled_at) : 0.0;
         ScreenStreamStats measured{.outgoing = true};
         std::vector<OutboundRtpStream> streams;
         uint64_t bytes = 0, encoded = 0;
@@ -366,7 +367,7 @@ namespace driscord::media {
             return;
         }
 
-        const double seconds = std::chrono::duration<double>(now - *previous_at).count();
+        const double seconds = utils::seconds(now - *previous_at);
         ScreenStreamStats measured{
             .measured_kbps = static_cast<int>(
                 std::llround(per_second(video.bytes_received + audio.bytes_received, seconds) * 8.0 / 1000.0)),

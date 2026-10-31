@@ -1,4 +1,4 @@
-#include "media/video/screen/sck_capture_mac.hpp"
+#include "media/video/screen/macos/sck_capture.hpp"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -7,8 +7,9 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include "media/media_config.hpp"
-#include "media/video/gpu/cv_pixel_frame_mac.hpp"
+#include "media/video/gpu/macos/cv_pixel_frame.hpp"
 #include "utils/log.hpp"
+#include "utils/metrics.hpp"
 
 #include "api/make_ref_counted.h"
 
@@ -21,6 +22,8 @@
 #include <utility>
 
 namespace driscord::media::detail {
+    using Clock = utils::MetricsClock;
+
     class SckFrames final {
     public:
         void sample(CMSampleBufferRef sample);
@@ -228,7 +231,7 @@ namespace driscord::media::detail {
         const FrameSize max_size;
         const int max_fps;
         FrameSize size;
-        std::chrono::steady_clock::time_point next_mode_check;
+        Clock::time_point next_mode_check;
         const std::shared_ptr<SckFrames> frames;
         dispatch_queue_t const queue;
         DRScreenStreamOutput* const output;
@@ -240,7 +243,7 @@ namespace driscord::media::detail {
         , max_size(max)
         , max_fps(fps)
         , size(initial)
-        , next_mode_check(std::chrono::steady_clock::now() + kDisplayModeCheckInterval)
+        , next_mode_check(Clock::now() + kDisplayModeCheckInterval)
         , frames(std::make_shared<SckFrames>())
         , queue(dispatch_queue_create(
               "driscord.screen-capture",
@@ -336,7 +339,7 @@ namespace driscord::media::detail {
     }
 
     SckCapture::Poll SckCapture::poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame) {
-        if (const auto now = std::chrono::steady_clock::now(); now >= impl_->next_mode_check) {
+        if (const auto now = Clock::now(); now >= impl_->next_mode_check) {
             impl_->next_mode_check = now + kDisplayModeCheckInterval;
             impl_->resize();
         }

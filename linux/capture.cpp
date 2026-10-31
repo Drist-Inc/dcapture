@@ -6,10 +6,10 @@
 
 #if defined(WEBRTC_USE_PIPEWIRE)
 #include "media/video/codecs/hardware_encoding.hpp"
-#include "media/video/gpu/cuda_dmabuf_converter_linux.hpp"
-#include "media/video/gpu/cuda_frames_linux.hpp"
-#include "media/video/gpu/ffmpeg_frames_linux.hpp"
-#include "media/video/screen/pipewire_gpu_capture_linux.hpp"
+#include "media/video/gpu/linux/cuda_dmabuf_converter.hpp"
+#include "media/video/gpu/linux/cuda_frames.hpp"
+#include "media/video/gpu/linux/ffmpeg_frames.hpp"
+#include "media/video/screen/linux/pipewire_gpu_capture.hpp"
 
 #include "libyuv/convert_argb.h"
 #include "modules/desktop_capture/linux/wayland/base_capturer_pipewire.h"
@@ -89,7 +89,11 @@ namespace {
         const auto& xres = libxres();
         if (!xres.query_client_ids)
             return 0;
-        XResClientIdSpec spec{.client = window, .mask = kXResLocalClientPidMask};
+
+        XResClientIdSpec spec{
+            .client = window,
+            .mask = kXResLocalClientPidMask,
+        };
         long count = 0;
         XResClientIdValue* ids = nullptr;
         webrtc::XErrorTrap error_trap(display);
@@ -228,10 +232,9 @@ namespace {
 } // namespace
 
 namespace driscord::media::detail {
+    using Clock = utils::MetricsClock;
 
-    void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
-        std::this_thread::sleep_until(deadline);
-    }
+    void DesktopVideoSource::wait_until(Clock::time_point deadline) { std::this_thread::sleep_until(deadline); }
 
     bool DesktopVideoSource::portal_available() {
 #if defined(WEBRTC_USE_PIPEWIRE)
@@ -289,7 +292,7 @@ namespace driscord::media::detail {
                                          const std::function<void(bool)>& ready) {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_native_frame;
         CaptureCallback callback(*this, latest_native_frame);
-        std::function<bool(std::chrono::steady_clock::time_point)> wait_for_frame;
+        std::function<bool(Clock::time_point)> wait_for_frame;
 #if defined(WEBRTC_USE_PIPEWIRE)
         CaptureThreadContext context;
         const auto nvenc_device = [this](GpuDeviceRequest request) -> std::optional<HardwareDevice> {
@@ -298,7 +301,7 @@ namespace driscord::media::detail {
                 return std::nullopt;
             return device;
         };
-        std::unique_ptr<PipeWireGpuCapture> gpu;
+        std::shared_ptr<PipeWireGpuCapture> gpu;
         int64_t gpu_adapter = 0;
         if (const auto device =
                 kind == DesktopCaptureKind::Portal ? nvenc_device(GpuDeviceRequest::Probe) : std::nullopt) {
@@ -308,9 +311,9 @@ namespace driscord::media::detail {
                 FrameSize max_size;
                 {
                     std::scoped_lock lock(mutex_);
-                    max_size = {max_resolution_.first, max_resolution_.second};
+                    max_size = {frame_.max_resolution.first, frame_.max_resolution.second};
                 }
-                gpu = std::make_unique<PipeWireGpuCapture>(std::move(*converter), max_size, max_fps);
+                gpu = std::make_shared<PipeWireGpuCapture>(std::move(*converter), max_size, max_fps);
                 wait_for_frame = [&](auto deadline) {
                     if (gpu->active())
                         return gpu->wait_until(deadline);
@@ -343,8 +346,18 @@ namespace driscord::media::detail {
 #if defined(WEBRTC_USE_PIPEWIRE)
         {
             std::scoped_lock lock(mutex_);
-            capture_metrics_ = [capture = gpu.get()](bool reset) -> std::optional<CaptureMetrics> {
-                return capture ? std::optional(capture->stats(reset)) : std::nullopt;
+            const std::weak_ptr<PipeWireGpuCapture> capture = gpu;
+            capture_metrics_ = [capture](bool begin) -> std::optional<CaptureMetrics> {
+                if (auto active = capture.lock()) {
+                    if (begin) {
+                        active->begin_metrics();
+                        return std::nullopt;
+                    }
+
+                    return active->finish_metrics();
+                }
+
+                return std::nullopt;
             };
         }
 #endif
@@ -381,12 +394,14 @@ namespace driscord::media::detail {
                                          nv12->width(),
                                          nv12->height()) != 0)
                 return;
-            publish_preview(BgraVideoFrameView{.data = pixels->data(),
-                                               .stride = row_bytes,
-                                               .width = nv12->width(),
-                                               .height = nv12->height(),
-                                               .timestamp_us = timestamp_us,
-                                               .keep_alive = pixels});
+            publish_preview(BgraVideoFrameView{
+                .data = pixels->data(),
+                .stride = row_bytes,
+                .width = nv12->width(),
+                .height = nv12->height(),
+                .timestamp_us = timestamp_us,
+                .keep_alive = pixels,
+            });
         };
         const auto preview = [&](const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us) {
             const uint64_t generation = preview_refresh_generation_;
@@ -444,7 +459,7 @@ namespace driscord::media::detail {
                 poll_gpu();
 #endif
         };
-        auto deadline = std::chrono::steady_clock::now();
+        auto deadline = Clock::now();
         do {
 #if defined(WEBRTC_USE_PIPEWIRE)
             context.dispatch_pending();

@@ -1,9 +1,9 @@
 #include "media/video/screen/video_source.hpp"
 
 #include "media/video/codecs/hardware_encoding.hpp"
-#include "media/video/gpu/cv_pixel_frame_mac.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
-#include "media/video/screen/sck_capture_mac.hpp"
+#include "media/video/gpu/macos/cv_pixel_frame.hpp"
+#include "media/video/screen/macos/sck_capture.hpp"
 
 #include "libyuv/convert_argb.h"
 #include "modules/desktop_capture/desktop_and_cursor_composer.h"
@@ -18,6 +18,7 @@
 #include <array>
 
 namespace driscord::media::detail {
+    using Clock = utils::MetricsClock;
 
     namespace {
         void request_screen_capture_access() {
@@ -57,9 +58,9 @@ namespace driscord::media::detail {
         return process;
     }
 
-    void DesktopVideoSource::wait_until(std::chrono::steady_clock::time_point deadline) {
+    void DesktopVideoSource::wait_until(Clock::time_point deadline) {
         // CGDisplayStream delivers IOSurface and damage updates on the capture thread's run loop.
-        for (auto now = std::chrono::steady_clock::now(); now < deadline; now = std::chrono::steady_clock::now()) {
+        for (auto now = Clock::now(); now < deadline; now = Clock::now()) {
             const auto remaining = std::chrono::duration<double>(deadline - now).count();
             if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining, false) == kCFRunLoopRunFinished) {
                 std::this_thread::sleep_until(deadline);
@@ -123,7 +124,7 @@ namespace driscord::media::detail {
         if (kind == DesktopCaptureKind::Screen && video_toolbox(GpuDeviceRequest::Probe)) {
             const auto [max_width, max_height] = [this] {
                 std::scoped_lock lock(mutex_);
-                return max_resolution_;
+                return frame_.max_resolution;
             }();
             auto started = SckCapture::start(source_id, {max_width, max_height}, max_fps);
             if (started) {
@@ -171,12 +172,14 @@ namespace driscord::media::detail {
                     LOG_WARNING() << "Screen capture: cannot read the ScreenCaptureKit frame for the preview";
                 return;
             }
-            publish_preview(BgraVideoFrameView{.data = pixels->data(),
-                                               .stride = row_bytes,
-                                               .width = size.width,
-                                               .height = size.height,
-                                               .timestamp_us = timestamp_us,
-                                               .keep_alive = pixels});
+            publish_preview(BgraVideoFrameView{
+                .data = pixels->data(),
+                .stride = row_bytes,
+                .width = size.width,
+                .height = size.height,
+                .timestamp_us = timestamp_us,
+                .keep_alive = pixels,
+            });
         };
         const auto preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
             if (!preview_due(timestamp_us))
@@ -228,7 +231,7 @@ namespace driscord::media::detail {
             LOG_ERROR() << "Screen capture: no ScreenCaptureKit result " << static_cast<int>(result);
         };
         const std::function<void()> cpu_probe = [&capturer] { capturer->CaptureFrame(); };
-        auto deadline = std::chrono::steady_clock::now();
+        auto deadline = Clock::now();
         do {
             if (sck && !video_toolbox(GpuDeviceRequest::Snapshot)) {
                 LOG_INFO()

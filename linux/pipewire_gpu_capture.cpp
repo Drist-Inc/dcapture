@@ -1,65 +1,61 @@
-#include "media/video/screen/pipewire_gpu_capture_linux.hpp"
+#include "media/video/screen/linux/pipewire_gpu_capture.hpp"
 
 #include "rtc_base/time_utils.h"
 #include "utils/log.hpp"
 
-#include <algorithm>
 #include <chrono>
 #include <utility>
 
 namespace driscord::media::detail {
+    using Clock = utils::MetricsClock;
 
     PipeWireGpuCapture::PipeWireGpuCapture(std::unique_ptr<DmaBufConverter> converter, FrameSize max_size, int max_fps)
         : converter_(std::move(converter))
         , max_size_(max_size)
         , rate_(max_fps) {}
 
-    PipeWireGpuCapture::~PipeWireGpuCapture() {
-        const auto measured = stats();
-        LOG_INFO() << "PipeWire GPU capture: received=" << measured.received
-                   << " rate_limited=" << measured.rate_limited << " converted=" << measured.converted
-                   << " replaced=" << measured.replaced << " consumed=" << measured.consumed
-                   << " no_slot=" << measured.no_slot << " received_span_us=" << measured.received_span_us
-                   << " conversion_us=" << measured.conversion_us
-                   << " conversion_max_us=" << measured.conversion_max_us;
-    }
-
     bool PipeWireGpuCapture::OnDmaBufFrame(const webrtc::SharedScreenCastStream::DmaBufFrame& frame) {
         if (frame.content.is_empty() || frame.planes.empty() || frame.drm_format == 0)
             return false;
-        const auto received = std::chrono::steady_clock::now();
+
+        uint64_t generation = 0;
+        std::optional<Clock::time_point> received;
         {
             std::scoped_lock lock(mutex_);
             if (state_ != State::Running)
                 return false;
-            stats_.upstream_skipped += frame.skipped_buffers;
-            if (last_pts_ns_ >= 0 && frame.pts_ns > last_pts_ns_)
-                stats_.pts_intervals.add(std::chrono::nanoseconds(frame.pts_ns - last_pts_ns_));
-            last_pts_ns_ = frame.pts_ns;
-            if (stats_.received++ == 0)
-                first_received_ = received;
-            else
-                stats_.intervals.add(received - last_received_);
-            last_received_ = received;
-            stats_.received_span_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(received - first_received_).count());
+
+            generation = metrics_generation_;
+            if (stats_) {
+                received = Clock::now();
+                stats_->upstream_skipped += frame.skipped_buffers;
+                if (last_pts_ns_ >= 0 && frame.pts_ns > last_pts_ns_)
+                    stats_->pts_intervals.add(std::chrono::nanoseconds(frame.pts_ns - last_pts_ns_));
+                last_pts_ns_ = frame.pts_ns;
+                if (stats_->received++ > 0)
+                    stats_->intervals.add(*received - last_received_);
+                last_received_ = *received;
+            }
+
             if (rate_.ShouldDropFrame(webrtc::TimeNanos())) {
-                ++stats_.rate_limited;
+                if (stats_)
+                    ++stats_->rate_limited;
                 return true;
             }
         }
+
         const auto target =
             fit_nv12_within(frame.content.width(), frame.content.height(), max_size_.width, max_size_.height);
-        const auto started = std::chrono::steady_clock::now();
-        DmaBufTimings timings;
-        auto converted = converter_->convert(frame, target, timings);
-        const auto elapsed = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+        const auto conversion_started = received ? Clock::now() : Clock::time_point{};
+        auto converted = converter_->convert(frame, target);
+        const auto conversion_finished = received ? Clock::now() : Clock::time_point{};
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> released;
         std::unique_lock lock(mutex_);
-        stats_.conversion.add(std::chrono::microseconds(elapsed));
-        stats_.conversion_us += elapsed;
-        stats_.conversion_max_us = std::max(stats_.conversion_max_us, elapsed);
+
+        const bool measured = stats_ && generation == metrics_generation_ && received;
+        if (measured)
+            stats_->conversion.add(conversion_finished - conversion_started);
+
         if (!converted) {
             if (state_ != State::Running)
                 return false;
@@ -71,25 +67,26 @@ namespace driscord::media::detail {
             return false;
         }
         if (!*converted) {
-            if (++stats_.no_slot == 1) {
+            if (measured)
+                ++stats_->no_slot;
+            if (!warned_no_slot_) {
+                warned_no_slot_ = true;
                 lock.unlock();
                 LOG_WARNING() << "Screen capture: no free GPU frame slot; dropping PipeWire frames";
             }
             return true;
         }
-        stats_.import_time.add(timings.import_time);
-        stats_.render_submit_time.add(timings.render_submit_time);
-        stats_.cuda_map_time.add(timings.cuda_map_time);
-        stats_.copy_submit_time.add(timings.copy_submit_time);
-        stats_.sync_time.add(timings.sync_time);
-        stats_.release_time.add(timings.release_time);
-        ++stats_.converted;
+
+        if (measured)
+            ++stats_->converted;
         if (state_ == State::Running) {
-            if (latest_)
-                ++stats_.replaced;
+            if (latest_ && measured)
+                ++stats_->replaced;
             released = std::move(latest_);
             latest_ = std::move(*converted);
-            latest_received_ = received;
+            latest_generation_ = measured ? generation : 0;
+            if (measured)
+                latest_received_ = *received;
             ready_.notify_one();
         }
         return true;
@@ -103,13 +100,16 @@ namespace driscord::media::detail {
         }
         if (!latest_)
             return Poll::NoFrame;
+
         frame = std::move(latest_);
-        ++stats_.consumed;
-        stats_.age.add(std::chrono::steady_clock::now() - latest_received_);
+        if (stats_ && latest_generation_ == metrics_generation_) {
+            ++stats_->consumed;
+            stats_->age.add(Clock::now() - latest_received_);
+        }
         return Poll::Frame;
     }
 
-    bool PipeWireGpuCapture::wait_until(std::chrono::steady_clock::time_point deadline) {
+    bool PipeWireGpuCapture::wait_until(Clock::time_point deadline) {
         std::unique_lock lock(mutex_);
         return ready_.wait_until(lock, deadline, [this] { return latest_ || state_ != State::Running; });
     }
@@ -129,13 +129,20 @@ namespace driscord::media::detail {
         return state_ == State::Running;
     }
 
-    PipeWireGpuCapture::Stats PipeWireGpuCapture::stats(bool reset) {
+    void PipeWireGpuCapture::begin_metrics() {
         std::scoped_lock lock(mutex_);
-        const auto result = stats_;
-        if (reset) {
-            stats_ = {};
-            last_pts_ns_ = -1;
-        }
+        stats_ = std::make_unique<Stats>();
+        ++metrics_generation_;
+        last_pts_ns_ = -1;
+    }
+
+    std::optional<PipeWireGpuCapture::Stats> PipeWireGpuCapture::finish_metrics() {
+        std::scoped_lock lock(mutex_);
+        if (!stats_)
+            return std::nullopt;
+
+        Stats result = std::move(*stats_);
+        stats_.reset();
         return result;
     }
 

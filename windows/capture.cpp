@@ -43,7 +43,7 @@ namespace {
     }
 
     struct CaptureTrace {
-        using Clock = driscord::utils::MetricsClock;
+        using Clock = utils::MetricsClock;
 
         explicit CaptureTrace(int fps)
             : max_fps(fps) {}
@@ -63,8 +63,8 @@ namespace {
         uint64_t failed = 0;
         uint64_t rejected = 0;
 
-        driscord::utils::MillisecondSamples gap;
-        driscord::utils::MillisecondSamples submit;
+        utils::MillisecondSamples gap;
+        utils::MillisecondSamples submit;
 
         void on_tick(bool textures, int mode) {
             if (!enabled)
@@ -86,7 +86,7 @@ namespace {
             if (!force && now - started < driscord::media::kScreenTraceInterval)
                 return;
 
-            const double seconds = driscord::utils::seconds(now - started);
+            const double seconds = utils::seconds(now - started);
             LOG_INFO() << std::format("Screen trace capture: seconds={:.2f} gpu={} max_fps={} preview_mode={} ticks={} "
                                       "tick_gap_avg_ms={:.3f} tick_gap_max_ms={:.3f} frames={} no_frame={} failed={} "
                                       "submit={} rejected={} submit_avg_ms={:.3f} submit_max_ms={:.3f}",
@@ -426,7 +426,7 @@ namespace driscord::media::detail {
                     {
                         const auto timestamp_us = webrtc::TimeMicros();
                         {
-                            driscord::utils::ScopedDuration duration(trace.enabled ? &trace.submit : nullptr);
+                            utils::ScopedDuration duration(trace.enabled ? &trace.submit : nullptr);
                             if (!submit_native(frame, timestamp_us) && trace.enabled)
                                 ++trace.rejected;
                         }

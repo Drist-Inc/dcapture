@@ -9,6 +9,7 @@
 #include "api/scoped_refptr.h"
 
 #include <memory>
+#include <sstream>
 #include <utility>
 
 namespace driscord::media {
@@ -50,7 +51,11 @@ namespace driscord::media {
     ScreenCapture::Impl::~Impl() { source->stop_capture(); }
 
     ScreenCapture::ScreenCapture(WebRtcRuntime& runtime, ScreenCaptureCallbacks callbacks, int injected_max_fps)
-        : impl_(std::make_shared<Impl>(runtime.impl_, std::move(callbacks), injected_max_fps)) {}
+        : impl_(std::make_shared<Impl>(runtime.impl_, std::move(callbacks), injected_max_fps)) {
+        std::ostringstream context;
+        context << "capture_owner=" << this;
+        impl_->source->set_diagnostic_context(context.str());
+    }
 
     ScreenCapture::~ScreenCapture() = default;
 

@@ -25,6 +25,10 @@ namespace driscord::media::detail {
             if (state_ != State::Running)
                 return false;
 
+            ++diagnostic_metrics_.received;
+            diagnostic_metrics_.upstream_skipped += frame.skipped_buffers;
+            diagnostic_metrics_.source_width = frame.content.width();
+            diagnostic_metrics_.source_height = frame.content.height();
             generation = metrics_generation_;
             if (stats_) {
                 received = Clock::now();
@@ -38,6 +42,7 @@ namespace driscord::media::detail {
             }
 
             if (rate_.ShouldDropFrame(webrtc::TimeNanos())) {
+                ++diagnostic_metrics_.rate_limited;
                 if (stats_)
                     ++stats_->rate_limited;
                 return true;
@@ -57,6 +62,9 @@ namespace driscord::media::detail {
             stats_->conversion.add(conversion_finished - conversion_started);
 
         if (!converted) {
+            ++diagnostic_metrics_.conversion_failed;
+            if (measured)
+                ++stats_->conversion_failed;
             if (state_ != State::Running)
                 return false;
             state_ = State::Failed;
@@ -67,6 +75,7 @@ namespace driscord::media::detail {
             return false;
         }
         if (!*converted) {
+            ++diagnostic_metrics_.no_slot;
             if (measured)
                 ++stats_->no_slot;
             if (!warned_no_slot_) {
@@ -77,9 +86,12 @@ namespace driscord::media::detail {
             return true;
         }
 
+        ++diagnostic_metrics_.converted;
         if (measured)
             ++stats_->converted;
         if (state_ == State::Running) {
+            if (latest_)
+                ++diagnostic_metrics_.replaced;
             if (latest_ && measured)
                 ++stats_->replaced;
             released = std::move(latest_);
@@ -102,6 +114,7 @@ namespace driscord::media::detail {
             return Poll::NoFrame;
 
         frame = std::move(latest_);
+        ++diagnostic_metrics_.consumed;
         if (stats_ && latest_generation_ == metrics_generation_) {
             ++stats_->consumed;
             stats_->age.add(Clock::now() - latest_received_);
@@ -127,6 +140,11 @@ namespace driscord::media::detail {
     bool PipeWireGpuCapture::active() const {
         std::scoped_lock lock(mutex_);
         return state_ == State::Running;
+    }
+
+    PipeWireGpuCapture::Stats PipeWireGpuCapture::diagnostic_metrics() const {
+        std::scoped_lock lock(mutex_);
+        return diagnostic_metrics_;
     }
 
     void PipeWireGpuCapture::begin_metrics() {

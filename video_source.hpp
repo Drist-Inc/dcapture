@@ -107,6 +107,22 @@ namespace driscord::media::detail {
         [[nodiscard]] bool capture_failed() const noexcept;
         [[nodiscard]] bool capture_paused() const noexcept;
         [[nodiscard]] int max_fps() const noexcept;
+        void set_diagnostic_context(std::string context);
+        void set_diagnostic_dynacast(bool active);
+
+        struct PreviewBufferMetrics {
+            uint64_t allocations = 0;
+            uint64_t temporary_allocations = 0;
+            uint64_t no_free_slot = 0;
+            size_t live_buffers = 0;
+            size_t live_temporary_buffers = 0;
+            size_t live_bytes = 0;
+            size_t peak_buffers = 0;
+            size_t peak_bytes = 0;
+            size_t occupied_slots = 0;
+        };
+        [[nodiscard]] PreviewBufferMetrics preview_buffer_metrics();
+
         void begin_capture_metrics();
         [[nodiscard]] std::optional<CaptureMetrics> finish_capture_metrics();
 
@@ -116,6 +132,24 @@ namespace driscord::media::detail {
         void RequestRefreshFrame() override;
 
     private:
+        enum class FrameOrigin
+        {
+            Fresh,
+            Repeated
+        };
+        enum class CaptureDrop
+        {
+            Adaptation,
+            NoBuffer,
+            Conversion
+        };
+        bool submit_native_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                 int64_t timestamp_us,
+                                 FrameOrigin origin);
+        void record_capture_frame(FrameOrigin origin, int width, int height, bool gpu);
+        void record_capture_drop(CaptureDrop reason);
+        void log_capture_summary(bool final = false);
+
         enum class LocalPreviewMode
         {
             Disabled,
@@ -154,6 +188,35 @@ namespace driscord::media::detail {
 
         using PreviewPixels = std::shared_ptr<std::vector<uint8_t>>;
         PreviewPixels acquire_preview_pixels(size_t size);
+        struct PreviewAccounting;
+        std::shared_ptr<PreviewAccounting> preview_accounting_;
+        const uint64_t diagnostic_id_;
+        std::string diagnostic_context_;
+        std::optional<bool> diagnostic_dynacast_;
+        struct CaptureDiagnostics {
+            utils::MetricsClock::time_point started = utils::MetricsClock::now();
+            utils::MetricsClock::time_point reported = started;
+            std::optional<utils::MetricsClock::time_point> last_fresh;
+            uint64_t fresh = 0;
+            uint64_t repeated = 0;
+            uint64_t forwarded = 0;
+            uint64_t adaptation_drops = 0;
+            uint64_t conversion_drops = 0;
+            uint64_t no_buffer_drops = 0;
+            uint64_t total_fresh = 0;
+            uint64_t total_repeated = 0;
+            uint64_t total_forwarded = 0;
+            uint64_t total_adaptation_drops = 0;
+            uint64_t total_conversion_drops = 0;
+            uint64_t total_no_buffer_drops = 0;
+            uint64_t gpu_pool_id = 0;
+            std::pair<int, int> source_size{0, 0};
+            std::pair<int, int> output_size{0, 0};
+            bool gpu = false;
+            bool active = false;
+        } diagnostics_;
+        std::function<std::optional<CaptureMetrics>()> capture_diagnostics_;
+        std::optional<CaptureMetrics> previous_capture_diagnostics_;
 
         struct PreviewRuntime {
             std::optional<int64_t> last_timestamp_us;

@@ -6,6 +6,9 @@
 
 #include "api/video/i420_buffer.h"
 #include "libyuv/convert_argb.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "media/video/gpu/linux/cuda_frames.hpp"
+#endif
 #include "libyuv/convert_from_argb.h"
 #include "libyuv/scale_argb.h"
 #if !defined(__ANDROID__)
@@ -42,6 +45,29 @@ namespace {
 namespace driscord::media::detail {
     using Clock = utils::MetricsClock;
 
+    namespace {
+        uint64_t next_capture_id() {
+            static std::atomic<uint64_t> id{0};
+            return id.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+    } // namespace
+
+    struct DesktopVideoSource::PreviewAccounting {
+        std::mutex mutex;
+        PreviewBufferMetrics metrics;
+        uint64_t id = 0;
+        std::string context;
+        bool stopped = false;
+
+        ~PreviewAccounting() {
+            LOG_INFO() << "Screen preview buffers released capture_id=" << id << " " << context
+                       << " live_buffers=" << metrics.live_buffers << " live_bytes=" << metrics.live_bytes
+                       << " peak_buffers=" << metrics.peak_buffers << " peak_bytes=" << metrics.peak_bytes
+                       << " allocations=" << metrics.allocations
+                       << " temporary_allocations=" << metrics.temporary_allocations;
+        }
+    };
+
     DesktopVideoSource::DesktopVideoSource(ErrorCallback on_error,
                                            EndedCallback on_capture_ended,
                                            PausedCallback on_capture_paused,
@@ -50,6 +76,8 @@ namespace driscord::media::detail {
                                            AdapterProvider render_adapter,
                                            int injected_max_fps)
         : VideoSource()
+        , preview_accounting_(std::make_shared<PreviewAccounting>())
+        , diagnostic_id_(next_capture_id())
         , on_error_(std::move(on_error))
         , on_capture_ended_(std::move(on_capture_ended))
         , on_capture_paused_(std::move(on_capture_paused))
@@ -59,6 +87,7 @@ namespace driscord::media::detail {
         , max_fps_(injected_max_fps) {
         if (injected_max_fps <= 0 || injected_max_fps > kMaxScreenFps)
             throw std::invalid_argument("unsupported injected screen frame rate");
+        preview_accounting_->id = diagnostic_id_;
     }
 
     DesktopVideoSource::~DesktopVideoSource() { stop_capture(); }
@@ -81,6 +110,154 @@ namespace driscord::media::detail {
         refresh_requested_.store(true, std::memory_order_relaxed);
     }
 
+    void DesktopVideoSource::set_diagnostic_context(std::string context) {
+        {
+            std::scoped_lock lock(mutex_, preview_accounting_->mutex);
+            if (diagnostic_context_ == context)
+                return;
+            diagnostic_context_ = context;
+            preview_accounting_->context = context;
+        }
+        LOG_INFO() << "Screen capture event=context capture_id=" << diagnostic_id_
+                   << " source_ptr=" << static_cast<const void*>(this) << " " << context;
+    }
+
+    void DesktopVideoSource::set_diagnostic_dynacast(bool active) {
+        std::string context;
+        {
+            std::scoped_lock lock(mutex_);
+            if (diagnostic_dynacast_ == active)
+                return;
+            diagnostic_dynacast_ = active;
+            context = diagnostic_context_;
+        }
+        LOG_INFO() << "Screen capture dynacast capture_id=" << diagnostic_id_ << " " << context << " active=" << active;
+    }
+
+    DesktopVideoSource::PreviewBufferMetrics DesktopVideoSource::preview_buffer_metrics() {
+        std::scoped_lock lock(mutex_, preview_accounting_->mutex);
+        auto result = preview_accounting_->metrics;
+        for (const auto& slot : preview_runtime_.pool) result.occupied_slots += slot && slot.use_count() > 1;
+        return result;
+    }
+
+    void DesktopVideoSource::record_capture_frame(FrameOrigin origin, int width, int height, bool gpu) {
+        std::scoped_lock lock(mutex_);
+        if (!diagnostics_.active) {
+            std::scoped_lock accounting_lock(preview_accounting_->mutex);
+            preview_accounting_->stopped = false;
+        }
+        diagnostics_.active = true;
+        if (origin == FrameOrigin::Fresh) {
+            ++diagnostics_.fresh;
+            ++diagnostics_.total_fresh;
+            diagnostics_.last_fresh = Clock::now();
+        } else {
+            ++diagnostics_.repeated;
+            ++diagnostics_.total_repeated;
+        }
+        diagnostics_.source_size = {width, height};
+        diagnostics_.gpu = gpu;
+        if (!gpu)
+            diagnostics_.gpu_pool_id = 0;
+    }
+
+    void DesktopVideoSource::record_capture_drop(CaptureDrop reason) {
+        std::scoped_lock lock(mutex_);
+        switch (reason) {
+            case CaptureDrop::Adaptation:
+                ++diagnostics_.adaptation_drops;
+                ++diagnostics_.total_adaptation_drops;
+                return;
+            case CaptureDrop::NoBuffer:
+                ++diagnostics_.no_buffer_drops;
+                ++diagnostics_.total_no_buffer_drops;
+                return;
+            case CaptureDrop::Conversion:
+                ++diagnostics_.conversion_drops;
+                ++diagnostics_.total_conversion_drops;
+                return;
+        }
+    }
+
+    void DesktopVideoSource::log_capture_summary(bool final) {
+        const auto now = Clock::now();
+        CaptureDiagnostics snapshot;
+        std::string context;
+        std::optional<bool> dynacast;
+        bool held_frame = false;
+        std::function<std::optional<CaptureMetrics>()> gpu_metrics;
+        {
+            std::scoped_lock lock(mutex_);
+            if (!diagnostics_.active || (!final && now - diagnostics_.reported < std::chrono::seconds(10)))
+                return;
+            snapshot = diagnostics_;
+            context = diagnostic_context_;
+            dynacast = diagnostic_dynacast_;
+            held_frame = static_cast<bool>(frame_.held_frame);
+            gpu_metrics = capture_diagnostics_;
+            diagnostics_.reported = now;
+            diagnostics_.fresh = 0;
+            diagnostics_.repeated = 0;
+            diagnostics_.forwarded = 0;
+            diagnostics_.adaptation_drops = 0;
+            diagnostics_.conversion_drops = 0;
+            diagnostics_.no_buffer_drops = 0;
+            if (final)
+                diagnostics_.active = false;
+        }
+        const auto buffers = preview_buffer_metrics();
+        const auto current_gpu = gpu_metrics ? gpu_metrics() : std::nullopt;
+        if (snapshot.gpu && current_gpu && current_gpu->source_width > 0 && current_gpu->source_height > 0)
+            snapshot.source_size = {current_gpu->source_width, current_gpu->source_height};
+        LOG_INFO()
+            << "Screen capture summary capture_id=" << diagnostic_id_ << " " << context << " final=" << final
+            << " sample_interval_ms="
+            << std::chrono::duration_cast<std::chrono::milliseconds>(now - snapshot.reported).count()
+            << " uptime_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(now - snapshot.started).count()
+            << " path=" << (snapshot.last_fresh ? (snapshot.gpu ? "GPU" : "CPU") : "unavailable")
+            << " gpu_pool_id=" << snapshot.gpu_pool_id << " source_width=" << snapshot.source_size.first
+            << " source_height=" << snapshot.source_size.second << " output_width=" << snapshot.output_size.first
+            << " output_height=" << snapshot.output_size.second << " held_frame=" << held_frame
+            << " target_fps=" << max_fps_.load() << " adaptation_max_fps=" << video_adapter()->GetMaxFramerate()
+            << " paused=" << capture_paused()
+            << " dynacast=" << (dynacast ? (*dynacast ? "active" : "inactive") : "unavailable")
+            << " fresh_frames=" << snapshot.fresh << " repeated_frames=" << snapshot.repeated
+            << " forwarded_frames=" << snapshot.forwarded
+            << " dropped_fps_limit=unavailable dropped_adaptation=" << snapshot.adaptation_drops
+            << " dropped_no_buffer=" << snapshot.no_buffer_drops << " dropped_conversion=" << snapshot.conversion_drops
+            << " total_fresh_frames=" << snapshot.total_fresh << " total_repeated_frames=" << snapshot.total_repeated
+            << " total_forwarded_frames=" << snapshot.total_forwarded
+            << " total_dropped_adaptation=" << snapshot.total_adaptation_drops
+            << " total_dropped_no_buffer=" << snapshot.total_no_buffer_drops
+            << " total_dropped_conversion=" << snapshot.total_conversion_drops << " last_fresh_age_ms="
+            << (snapshot.last_fresh
+                    ? std::to_string(
+                          std::chrono::duration_cast<std::chrono::milliseconds>(now - *snapshot.last_fresh).count())
+                    : "unavailable")
+            << " preview_allocations=" << buffers.allocations
+            << " preview_temporary_allocations=" << buffers.temporary_allocations
+            << " preview_live_buffers=" << buffers.live_buffers
+            << " preview_live_temporary_buffers=" << buffers.live_temporary_buffers
+            << " preview_live_bytes=" << buffers.live_bytes << " preview_peak_buffers=" << buffers.peak_buffers
+            << " preview_peak_bytes=" << buffers.peak_bytes << " preview_occupied_slots=" << buffers.occupied_slots
+            << " preview_no_free_slot=" << buffers.no_free_slot;
+        if (const auto& current = current_gpu; current && current->received > 0) {
+            const auto previous = previous_capture_diagnostics_.value_or(CaptureMetrics{});
+            LOG_INFO() << "PipeWire GPU capture summary capture_id=" << diagnostic_id_ << " " << context
+                       << " final=" << final << " received_frames=" << current->received - previous.received
+                       << " upstream_skipped=" << current->upstream_skipped - previous.upstream_skipped
+                       << " dropped_fps_limit=" << current->rate_limited - previous.rate_limited
+                       << " converted_frames=" << current->converted - previous.converted
+                       << " replaced_frames=" << current->replaced - previous.replaced
+                       << " consumed_frames=" << current->consumed - previous.consumed
+                       << " dropped_no_buffer=" << current->no_slot - previous.no_slot
+                       << " dropped_conversion=" << current->conversion_failed - previous.conversion_failed
+                       << " source_width=" << current->source_width << " source_height=" << current->source_height;
+            previous_capture_diagnostics_ = current;
+        }
+    }
+
     void DesktopVideoSource::report_error(std::string message) const {
         if (on_error_) {
             on_error_(std::move(message));
@@ -100,6 +277,9 @@ namespace driscord::media::detail {
             return false;
         }
 
+        log_capture_summary();
+        record_capture_frame(FrameOrigin::Fresh, width, height, false);
+
         if (preview == Preview::Include)
             publish_preview(bgra, width, height, stride, timestamp_us);
 
@@ -117,6 +297,7 @@ namespace driscord::media::detail {
             frame_.input_size = {fitted.width, fitted.height};
         }
         if (!adaptation) {
+            record_capture_drop(CaptureDrop::Adaptation);
             return false;
         }
         const bool scaled = fitted.width != width || fitted.height != height;
@@ -134,20 +315,25 @@ namespace driscord::media::detail {
                                   fitted.width,
                                   fitted.height,
                                   libyuv::kFilterBox) != 0) {
+                record_capture_drop(CaptureDrop::Conversion);
                 return false;
             }
             source = scaled_bgra_.data();
             source_stride = static_cast<int>(scaled_stride);
         }
-        auto input = convert_frame(CameraFrameView{
-            .format = CameraPixelFormat::Bgra,
-            .width = fitted.width,
-            .height = fitted.height,
-            .planes = {source},
-            .strides = {source_stride},
-            .plane_sizes = {static_cast<size_t>(source_stride) * static_cast<size_t>(fitted.height)},
-        });
+        FrameFailure failure = FrameFailure::Conversion;
+        auto input = convert_frame(
+            CameraFrameView{
+                .format = CameraPixelFormat::Bgra,
+                .width = fitted.width,
+                .height = fitted.height,
+                .planes = {source},
+                .strides = {source_stride},
+                .plane_sizes = {static_cast<size_t>(source_stride) * static_cast<size_t>(fitted.height)},
+            },
+            &failure);
         if (!input) {
+            record_capture_drop(failure == FrameFailure::NoBuffer ? CaptureDrop::NoBuffer : CaptureDrop::Conversion);
             return false;
         }
         {
@@ -160,9 +346,26 @@ namespace driscord::media::detail {
 
     bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
                                            int64_t timestamp_us) {
+        return submit_native_frame(frame, timestamp_us, FrameOrigin::Fresh);
+    }
+
+    bool DesktopVideoSource::submit_native_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                                 int64_t timestamp_us,
+                                                 FrameOrigin origin) {
         if (!frame || frame->width() <= 0 || frame->height() <= 0 || timestamp_us < 0) {
             return false;
         }
+        log_capture_summary();
+        record_capture_frame(origin,
+                             frame->width(),
+                             frame->height(),
+                             frame->type() == webrtc::VideoFrameBuffer::Type::kNative);
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (const auto* cuda = CudaFrameBuffer::from(*frame)) {
+            std::scoped_lock lock(mutex_);
+            diagnostics_.gpu_pool_id = cuda->pool()->revision();
+        }
+#endif
         std::pair<int, int> limits;
         {
             std::scoped_lock lock(mutex_);
@@ -178,12 +381,14 @@ namespace driscord::media::detail {
             frame_.input_size = {fitted.width, fitted.height};
         }
         if (!adaptation) {
+            record_capture_drop(CaptureDrop::Adaptation);
             return false;
         }
         auto input = frame;
         if (fitted.width != frame->width() || fitted.height != frame->height()) {
             input = frame->Scale(fitted.width, fitted.height);
             if (!input) {
+                record_capture_drop(CaptureDrop::Conversion);
                 return false;
             }
         }
@@ -326,17 +531,57 @@ namespace driscord::media::detail {
     }
 
     DesktopVideoSource::PreviewPixels DesktopVideoSource::acquire_preview_pixels(size_t size) {
+        std::scoped_lock lock(mutex_);
+        const auto allocate = [this, size](bool temporary) {
+            auto accounting = preview_accounting_;
+            auto pixels = std::make_unique<std::vector<uint8_t>>(size);
+            {
+                std::scoped_lock lock(accounting->mutex);
+                auto& metrics = accounting->metrics;
+                ++metrics.allocations;
+                metrics.temporary_allocations += temporary;
+                metrics.no_free_slot += temporary;
+                ++metrics.live_buffers;
+                metrics.live_temporary_buffers += temporary;
+                metrics.live_bytes += pixels->capacity();
+                metrics.peak_buffers = std::max(metrics.peak_buffers, metrics.live_buffers);
+                metrics.peak_bytes = std::max(metrics.peak_bytes, metrics.live_bytes);
+            }
+            return PreviewPixels(pixels.release(), [accounting, temporary](std::vector<uint8_t>* pixels) {
+                const auto bytes = pixels->capacity();
+                delete pixels;
+                std::string context;
+                PreviewBufferMetrics remaining;
+                bool drained = false;
+                {
+                    std::scoped_lock lock(accounting->mutex);
+                    auto& metrics = accounting->metrics;
+                    --metrics.live_buffers;
+                    metrics.live_bytes -= bytes;
+                    metrics.live_temporary_buffers -= temporary;
+                    drained = temporary && metrics.live_temporary_buffers == 0 && accounting->stopped;
+                    if (drained) {
+                        context = accounting->context;
+                        remaining = metrics;
+                    }
+                }
+                if (drained)
+                    LOG_INFO() << "Screen preview temporary buffers drained capture_id=" << accounting->id << " "
+                               << context << " live_buffers=" << remaining.live_buffers
+                               << " live_bytes=" << remaining.live_bytes;
+            });
+        };
         for (auto& slot : preview_runtime_.pool) {
             if (slot && slot.use_count() == 1 && slot->size() == size)
                 return slot;
         }
         for (auto& slot : preview_runtime_.pool) {
             if (!slot || slot.use_count() == 1) {
-                slot = std::make_shared<std::vector<uint8_t>>(size);
+                slot = allocate(false);
                 return slot;
             }
         }
-        return std::make_shared<std::vector<uint8_t>>(size);
+        return allocate(true);
     }
 
     void DesktopVideoSource::publish_preview(VideoFrameView frame) {
@@ -360,13 +605,18 @@ namespace driscord::media::detail {
                                                   const Adaptation& adaptation,
                                                   int64_t timestamp_us) {
         const bool refresh = refresh_requested_.exchange(false, std::memory_order_relaxed);
-        if (!publish_frame(frame, adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra))) {
+        FrameFailure failure = FrameFailure::Conversion;
+        if (!publish_frame(frame, adaptation, timestamp_us, 0, output_color_space(CameraPixelFormat::Bgra), &failure)) {
             if (refresh)
                 refresh_requested_.store(true, std::memory_order_relaxed);
+            record_capture_drop(failure == FrameFailure::NoBuffer ? CaptureDrop::NoBuffer : CaptureDrop::Conversion);
             return false;
         }
         std::scoped_lock lock(mutex_);
         frame_.heartbeat.on_frame(CaptureHeartbeat::Clock::now());
+        ++diagnostics_.forwarded;
+        ++diagnostics_.total_forwarded;
+        diagnostics_.output_size = {adaptation.width, adaptation.height};
         return true;
     }
 
@@ -379,9 +629,15 @@ namespace driscord::media::detail {
         if (!held) {
             return false;
         }
+        {
+            std::scoped_lock lock(mutex_);
+            ++diagnostics_.repeated;
+            ++diagnostics_.total_repeated;
+        }
         if (const auto adaptation = adapt_frame(held->width(), held->height(), timestamp_us)) {
             return publish_screen_frame(held, *adaptation, timestamp_us);
         }
+        record_capture_drop(CaptureDrop::Adaptation);
         return false;
     }
 
@@ -398,7 +654,7 @@ namespace driscord::media::detail {
         // Adaptation can reject the newest WGC frame while every sender layer is off.
         // Retry that capture when it becomes due, even if no frame was accepted before.
         if (latest_native)
-            (void) submit_native(latest_native, timestamp_us);
+            (void) submit_native_frame(latest_native, timestamp_us, FrameOrigin::Repeated);
         else
             (void) repeat_held_frame(timestamp_us);
     }
@@ -513,12 +769,19 @@ namespace driscord::media::detail {
         capture_state_ = CaptureState::Running;
         hold_ = CaptureHold(CaptureHold::Clock::now());
         refresh_requested_.store(false, std::memory_order_relaxed);
+        {
+            std::scoped_lock lock(preview_accounting_->mutex);
+            preview_accounting_->stopped = false;
+        }
         auto ready = std::make_shared<std::promise<bool>>();
         auto ready_result = ready->get_future();
         {
             std::scoped_lock lock(mutex_);
             frame_.max_resolution = {max_width, max_height};
             frame_.heartbeat = CaptureHeartbeat{};
+            diagnostics_ = {};
+            diagnostics_.active = true;
+            previous_capture_diagnostics_.reset();
             capture_thread_ = std::thread([this, kind, native_id = *native_id, max_fps, window_method, ready]() {
                 bool ready_signaled = false;
                 auto signal_ready = [&ready, &ready_signaled](bool value) {
@@ -565,11 +828,19 @@ namespace driscord::media::detail {
         if (hold_.should_repeat(now) && !refreshed) {
             (void) repeat_held_frame(webrtc::TimeMicros());
         }
+        log_capture_summary();
         const bool paused = hold_.paused();
         auto previous = paused ? CaptureState::Running : CaptureState::Paused;
-        if (capture_state_.compare_exchange_strong(previous, paused ? CaptureState::Paused : CaptureState::Running) &&
-            on_capture_paused_) {
-            on_capture_paused_(paused);
+        if (capture_state_.compare_exchange_strong(previous, paused ? CaptureState::Paused : CaptureState::Running)) {
+            std::string context;
+            {
+                std::scoped_lock lock(mutex_);
+                context = diagnostic_context_;
+            }
+            LOG_INFO() << "Screen capture pause capture_id=" << diagnostic_id_ << " " << context
+                       << " paused=" << paused;
+            if (on_capture_paused_)
+                on_capture_paused_(paused);
         }
         deadline = std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), Clock::now());
         if (wait_for_frame && !paused) {
@@ -596,15 +867,27 @@ namespace driscord::media::detail {
         if (old.joinable()) {
             old.join();
         }
-        std::scoped_lock lock(mutex_);
-        capture_metrics_ = {};
-        frame_ = {};
-
-        preview_runtime_.last_timestamp_us.reset();
-        preview_runtime_.deadline_us.reset();
-        preview_runtime_.deadline_fps = 0;
-
-        refresh_requested_.store(false, std::memory_order_relaxed);
+        webrtc::scoped_refptr<webrtc::VideoFrameBuffer> released;
+        {
+            std::scoped_lock lock(mutex_);
+            capture_metrics_ = {};
+            released = std::move(frame_.held_frame);
+            frame_ = {};
+            preview_runtime_.last_timestamp_us.reset();
+            preview_runtime_.deadline_us.reset();
+            preview_runtime_.deadline_fps = 0;
+            refresh_requested_.store(false, std::memory_order_relaxed);
+        }
+        {
+            std::scoped_lock lock(preview_accounting_->mutex);
+            preview_accounting_->stopped = true;
+        }
+        released = nullptr;
+        log_capture_summary(true);
+        {
+            std::scoped_lock lock(mutex_);
+            capture_diagnostics_ = {};
+        }
     }
 
     void DesktopVideoSource::begin_capture_metrics() {

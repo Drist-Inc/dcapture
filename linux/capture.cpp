@@ -347,6 +347,11 @@ namespace driscord::media::detail {
         {
             std::scoped_lock lock(mutex_);
             const std::weak_ptr<PipeWireGpuCapture> capture = gpu;
+            capture_diagnostics_ = [capture]() -> std::optional<CaptureMetrics> {
+                if (auto active = capture.lock())
+                    return active->diagnostic_metrics();
+                return std::nullopt;
+            };
             capture_metrics_ = [capture](bool begin) -> std::optional<CaptureMetrics> {
                 if (auto active = capture.lock()) {
                     if (begin) {
@@ -478,9 +483,11 @@ namespace driscord::media::detail {
             }
         } while (true);
 #if defined(WEBRTC_USE_PIPEWIRE)
+        const auto final_gpu_metrics = gpu ? std::optional(gpu->diagnostic_metrics()) : std::nullopt;
         {
             std::scoped_lock lock(mutex_);
             capture_metrics_ = {};
+            capture_diagnostics_ = [final_gpu_metrics] { return final_gpu_metrics; };
         }
 #endif
     }

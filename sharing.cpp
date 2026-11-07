@@ -2,6 +2,7 @@
 
 #include "media/runtime.hpp"
 #include "utils/log.hpp"
+#include "utils/metrics.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -82,11 +83,15 @@ namespace driscord::media {
                                }
                                callbacks_.on_local_frame(frame);
                            },
-                   }) {}
+                   }) {
+        LOG_INFO() << "Screen share event=created share_id=" << this << " capture_owner=" << &capture_;
+    }
 
     ScreenSharing::~ScreenSharing() { shutdown(); }
 
     void ScreenSharing::shutdown() {
+        const auto started = utils::MetricsClock::now();
+        LOG_INFO() << "Screen share event=shutdown_begin share_id=" << this;
         worker_.stop();
         std::unique_ptr<SystemAudioCapture> system_audio;
         {
@@ -101,6 +106,8 @@ namespace driscord::media {
         if (system_audio) {
             system_audio->stop();
         }
+        LOG_INFO() << "Screen share event=shutdown_complete share_id=" << this << " duration_ms="
+                   << std::chrono::duration<double, std::milli>(utils::MetricsClock::now() - started).count();
     }
 
     SharingRequest limited_sharing_request(SharingRequest request, int max_height, int max_fps) {
@@ -259,12 +266,20 @@ namespace driscord::media {
     }
 
     void ScreenSharing::answer_start(uint64_t request, const SharingRequest& sharing, bool update) {
+        const auto started = utils::MetricsClock::now();
+        LOG_INFO() << "Screen share event=" << (update ? "settings_begin" : "start_begin") << " share_id=" << this
+                   << " request=" << request << " target_fps=" << sharing.fps << " max_width=" << sharing.max_width
+                   << " max_height=" << sharing.max_height
+                   << " capture_kind=" << static_cast<int>(sharing.selection.kind);
         bool overtaken = false;
         {
             std::scoped_lock lock(mutex_);
             overtaken = requests_.overtaken(request);
         }
         const auto result = overtaken ? StartResult::Overtaken : start(request, sharing, update);
+        LOG_INFO() << "Screen share event=" << (update ? "settings_complete" : "start_complete") << " share_id=" << this
+                   << " request=" << request << " result=" << to_string(result) << " duration_ms="
+                   << std::chrono::duration<double, std::milli>(utils::MetricsClock::now() - started).count();
         if (result != StartResult::Started) {
             LOG_INFO() << "Screen share: start " << request << " " << to_string(result);
         }
@@ -398,11 +413,15 @@ namespace driscord::media {
             if (state_.state() != state)
                 return;
         }
+        LOG_INFO() << "Screen share event=state share_id=" << this << " active=" << (state != SharingState::State::Off)
+                   << " paused=" << (state == SharingState::State::Paused);
         if (callbacks_.on_changed)
             callbacks_.on_changed(state);
     }
 
     void ScreenSharing::stop() {
+        const auto started = utils::MetricsClock::now();
+        LOG_INFO() << "Screen share event=stop_begin share_id=" << this;
         std::unique_ptr<SystemAudioCapture> system_audio;
         bool was_sharing = false;
         {
@@ -423,6 +442,9 @@ namespace driscord::media {
         if (was_sharing && callbacks_.on_local_frame_removed) {
             callbacks_.on_local_frame_removed();
         }
+        LOG_INFO() << "Screen share event=stop_complete share_id=" << this << " was_sharing=" << was_sharing
+                   << " duration_ms="
+                   << std::chrono::duration<double, std::milli>(utils::MetricsClock::now() - started).count();
     }
 
     bool ScreenSharing::local_preview_enabled() const {

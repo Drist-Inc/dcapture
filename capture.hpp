@@ -24,6 +24,9 @@ namespace driscord::media {
         uint64_t replaced = 0;
         uint64_t consumed = 0;
         uint64_t no_slot = 0;
+        uint64_t conversion_failed = 0;
+        int source_width = 0;
+        int source_height = 0;
         TimingStats intervals;
         TimingStats pts_intervals;
         TimingStats conversion;

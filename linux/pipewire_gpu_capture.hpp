@@ -48,6 +48,7 @@ namespace driscord::media::detail {
         bool wait_until(utils::MetricsClock::time_point deadline);
         void disable();
         [[nodiscard]] bool active() const;
+        [[nodiscard]] Stats diagnostic_metrics() const;
         void begin_metrics();
         [[nodiscard]] std::optional<Stats> finish_metrics();
 
@@ -68,6 +69,7 @@ namespace driscord::media::detail {
         State state_ = State::Running;
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
         std::unique_ptr<Stats> stats_;
+        Stats diagnostic_metrics_;
         uint64_t metrics_generation_ = 0;
         uint64_t latest_generation_ = 0;
         bool warned_no_slot_ = false;

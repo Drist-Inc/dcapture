@@ -112,11 +112,8 @@ namespace {
         }
     };
 
-    bool window_hidden(int64_t window_id) {
-        const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(window_id));
-        if (!IsWindow(window))
-            return false;
-        if (IsIconic(window) || !IsWindowVisible(window))
+    bool window_minimized_or_cloaked(HWND window) {
+        if (IsIconic(window))
             return true;
         DWORD cloaked = 0;
         return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
@@ -458,8 +455,15 @@ namespace driscord::media::detail {
             LOG_ERROR() << "texture_probe: no result";
         };
         const std::function<void()> cpu_probe = [&] { capturer->CaptureFrame(); };
+        const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(source_id));
         auto deadline = Clock::now();
         do {
+            // Closing to the tray can leave the window handle alive.
+            if (kind == DesktopCaptureKind::Window && (!IsWindow(window) || !IsWindowVisible(window))) {
+                OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
+                break;
+            }
+
             trace.on_tick(textures != nullptr, static_cast<int>(preview_mode_.load()));
             const auto current_hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Snapshot) : std::nullopt;
             const auto current_device = current_hardware ? current_hardware->d3d : nullptr;
@@ -490,7 +494,7 @@ namespace driscord::media::detail {
                     }
                 }
             }
-            const bool hidden = kind == DesktopCaptureKind::Window && window_hidden(source_id);
+            const bool hidden = kind == DesktopCaptureKind::Window && window_minimized_or_cloaked(window);
             const uint64_t refresh_generation = preview_refresh_generation_;
             if (refresh_generation != preview_refresh_generation) {
                 preview_refresh_generation = refresh_generation;

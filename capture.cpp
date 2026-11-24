@@ -86,6 +86,8 @@ namespace driscord::media {
         impl_->source->set_preview_enabled(enabled, full_resolution);
     }
 
+    void ScreenCapture::set_local_preview_fps(int fps) { impl_->source->set_local_preview_fps(fps); }
+
     void ScreenCapture::set_remote_preview_enabled(bool enabled) { impl_->source->set_remote_preview_enabled(enabled); }
 
     bool ScreenCapture::portal_available() { return detail::DesktopVideoSource::portal_available(); }

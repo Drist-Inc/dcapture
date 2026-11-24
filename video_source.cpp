@@ -409,6 +409,14 @@ namespace driscord::media::detail {
             ++preview_refresh_generation_;
     }
 
+    void DesktopVideoSource::set_local_preview_fps(int fps) {
+        if (!is_supported_local_preview_fps(fps)) {
+            LOG_WARNING() << "Screen preview: ignoring unsupported FPS " << fps;
+            return;
+        }
+        local_preview_fps_.store(fps, std::memory_order_relaxed);
+    }
+
     void DesktopVideoSource::set_remote_preview_enabled(bool enabled) {
         std::scoped_lock lock(mutex_);
         if (remote_preview_enabled_ == enabled)
@@ -456,7 +464,9 @@ namespace driscord::media::detail {
         const auto mode = preview_mode_.load();
         if (mode == PreviewMode::Disabled || !on_preview_ || timestamp_us < 0)
             return false;
-        const auto fps = [mode] {
+        const int capture_fps = max_fps_.load(std::memory_order_relaxed);
+        const int local_preview_fps = local_preview_fps_.load(std::memory_order_relaxed);
+        const auto fps = [mode, local_preview_fps, capture_fps] {
             switch (mode) {
                 case PreviewMode::Remote:
                     return kRemotePreviewMaxFps;
@@ -464,7 +474,8 @@ namespace driscord::media::detail {
                 case PreviewMode::FullResolution:
                 case PreviewMode::BoundedAndRemote:
                 case PreviewMode::FullResolutionAndRemote:
-                    return kLocalPreviewMaxFps;
+                    return std::min(local_preview_fps == kLocalPreviewFollowsStream ? capture_fps : local_preview_fps,
+                                    capture_fps);
                 case PreviewMode::Disabled:
                     return 0;
             }

@@ -178,6 +178,10 @@ namespace driscord::media {
         });
     }
 
+    void ScreenSharing::set_local_preview_fps(int fps) {
+        worker_.schedule([this, fps] { capture_.set_local_preview_fps(fps); });
+    }
+
     void ScreenSharing::refresh_targets(int thumbnail_width, int thumbnail_height) {
         std::scoped_lock lock(mutex_);
         worker_.schedule([this,

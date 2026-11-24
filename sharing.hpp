@@ -65,6 +65,7 @@ namespace driscord::media {
         uint64_t request_update(SharingRequest request);
         void request_stop();
         void set_local_preview_enabled(bool enabled, bool full_resolution = false);
+        void set_local_preview_fps(int fps);
         void set_remote_preview_enabled(bool enabled);
         void refresh_targets(int thumbnail_width = 0, int thumbnail_height = 0);
         void request_thumbnail(CaptureSelection selection, int max_width, int max_height);

@@ -90,6 +90,7 @@ namespace driscord::media::detail {
                          int64_t timestamp_us,
                          Preview preview = Preview::Include);
         void set_preview_enabled(bool enabled, bool full_resolution = false);
+        void set_local_preview_fps(int fps);
         void set_remote_preview_enabled(bool enabled);
 
         [[nodiscard]] static bool portal_available();
@@ -241,6 +242,7 @@ namespace driscord::media::detail {
         const PreviewCallback on_preview_;
 
         std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
+        std::atomic<int> local_preview_fps_{kDefaultLocalPreviewFps};
         std::atomic<uint64_t> preview_refresh_generation_{0};
         PreviewRuntime preview_runtime_;
 

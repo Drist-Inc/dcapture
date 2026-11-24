@@ -109,6 +109,7 @@ namespace driscord::media {
         [[nodiscard]] bool
         submit_bgra_frame(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
         void set_preview_enabled(bool enabled, bool full_resolution = false);
+        void set_local_preview_fps(int fps);
         void set_remote_preview_enabled(bool enabled);
 
         [[nodiscard]] static bool portal_available();

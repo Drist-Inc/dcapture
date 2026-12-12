@@ -14,6 +14,7 @@
 #include "api/make_ref_counted.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -28,6 +29,7 @@ namespace driscord::media::detail {
     public:
         void sample(CMSampleBufferRef sample);
         void fail(const std::string& reason);
+        [[nodiscard]] bool wait_until(Clock::time_point deadline);
         [[nodiscard]] SckCapture::Poll take(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
 
     private:
@@ -40,6 +42,7 @@ namespace driscord::media::detail {
         void put(CVPixelBufferRef buffer);
 
         std::mutex mutex_;
+        std::condition_variable ready_;
         State state_ = State::Running;
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
     };
@@ -193,9 +196,13 @@ namespace driscord::media::detail {
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> frame =
             webrtc::make_ref_counted<CvPixelFrameBuffer>(CVPixelBufferRetain(buffer),
                                                          TextureView{{0, 0, width, height}, width, height});
-        std::scoped_lock lock(mutex_);
-        if (state_ == State::Running)
+        {
+            std::scoped_lock lock(mutex_);
+            if (state_ != State::Running)
+                return;
             std::swap(latest_, frame);
+        }
+        ready_.notify_one();
     }
 
     void SckFrames::fail(const std::string& reason) {
@@ -205,7 +212,13 @@ namespace driscord::media::detail {
                 return;
             state_ = State::Failed;
         }
+        ready_.notify_one();
         LOG_WARNING() << "Screen capture: " << reason;
+    }
+
+    bool SckFrames::wait_until(Clock::time_point deadline) {
+        std::unique_lock lock(mutex_);
+        return ready_.wait_until(lock, deadline, [this] { return latest_ || state_ != State::Running; });
     }
 
     SckCapture::Poll SckFrames::take(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame) {
@@ -337,6 +350,8 @@ namespace driscord::media::detail {
             return std::make_unique<SckCapture>(std::move(impl));
         }
     }
+
+    bool SckCapture::wait_until(Clock::time_point deadline) { return impl_->frames->wait_until(deadline); }
 
     SckCapture::Poll SckCapture::poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame) {
         if (const auto now = Clock::now(); now >= impl_->next_mode_check) {

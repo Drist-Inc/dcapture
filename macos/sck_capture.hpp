@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/video/gpu/frame_geometry.hpp"
+#include "utils/metrics.hpp"
 
 #include "api/scoped_refptr.h"
 #include "api/video/video_frame_buffer.h"
@@ -28,6 +29,7 @@ namespace driscord::media::detail {
         SckCapture& operator=(const SckCapture&) = delete;
 
         [[nodiscard]] Poll poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
+        [[nodiscard]] bool wait_until(utils::MetricsClock::time_point deadline);
 
         struct Impl;
         explicit SckCapture(std::unique_ptr<Impl> impl);

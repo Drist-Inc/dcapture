@@ -231,6 +231,14 @@ namespace driscord::media::detail {
             LOG_ERROR() << "Screen capture: no ScreenCaptureKit result " << static_cast<int>(result);
         };
         const std::function<void()> cpu_probe = [&capturer] { capturer->CaptureFrame(); };
+        // ScreenCaptureKit paces samples on its dispatch queue. Wake on a fresh
+        // frame while keeping the run loop for the WebRTC fallback capturer.
+        const std::function<bool(Clock::time_point)> wait_for_frame = [&](auto deadline) {
+            if (sck)
+                return sck->wait_until(deadline);
+            wait_until(deadline);
+            return false;
+        };
         auto deadline = Clock::now();
         do {
             if (sck && !video_toolbox(GpuDeviceRequest::Snapshot)) {
@@ -246,7 +254,7 @@ namespace driscord::media::detail {
                     break;
                 }
             }
-            if (!capture_tick(sck ? sck_probe : cpu_probe, false, max_fps, deadline))
+            if (!capture_tick(sck ? sck_probe : cpu_probe, false, max_fps, deadline, wait_for_frame))
                 break;
         } while (true);
     }

@@ -24,6 +24,7 @@
 #include <chrono>
 #include <format>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string_view>
 
@@ -207,6 +208,13 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::wait_until(Clock::time_point deadline) {
+        // The capture thread owns one auto-reset timer for its entire lifetime.
+        thread_local const std::unique_ptr<void, decltype(&CloseHandle)> timer(
+            CreateWaitableTimerExW(nullptr,
+                                   nullptr,
+                                   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_MODIFY_STATE | SYNCHRONIZE),
+            &CloseHandle);
         const auto remaining = deadline - Clock::now();
         if (remaining <= Clock::duration::zero()) {
             return;
@@ -214,13 +222,8 @@ namespace driscord::media::detail {
         LARGE_INTEGER due{};
         due.QuadPart =
             -std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>>(remaining).count();
-        const HANDLE timer =
-            CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        const bool waited = timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
-                            WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
-        if (timer) {
-            CloseHandle(timer);
-        }
+        const bool waited = timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) &&
+                            WaitForSingleObject(timer.get(), INFINITE) == WAIT_OBJECT_0;
         if (!waited) {
             std::this_thread::sleep_until(deadline);
         }

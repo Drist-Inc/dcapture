@@ -9,8 +9,8 @@
 
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
-#include <vector>
 
 #if !defined(__ANDROID__)
 namespace {
@@ -74,13 +74,13 @@ namespace driscord::media::detail {
         if (size.width == frame.width && size.height == frame.height && frame.keep_alive)
             return frame;
         const int stride = size.width * 4;
-        auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(stride) * size.height);
+        auto pixels = std::make_shared_for_overwrite<uint8_t[]>(static_cast<size_t>(stride) * size.height);
         if (size.width != frame.width || size.height != frame.height) {
             if (libyuv::ARGBScale(frame.data,
                                   frame.stride,
                                   frame.width,
                                   frame.height,
-                                  pixels->data(),
+                                  pixels.get(),
                                   stride,
                                   size.width,
                                   size.height,
@@ -88,11 +88,11 @@ namespace driscord::media::detail {
                 return std::nullopt;
         } else {
             for (int row = 0; row < size.height; ++row)
-                std::memcpy(pixels->data() + static_cast<size_t>(row) * stride,
+                std::memcpy(pixels.get() + static_cast<size_t>(row) * stride,
                             frame.data + static_cast<size_t>(row) * frame.stride,
                             stride);
         }
-        return BgraVideoFrameView{.data = pixels->data(),
+        return BgraVideoFrameView{.data = pixels.get(),
                                   .stride = stride,
                                   .width = size.width,
                                   .height = size.height,

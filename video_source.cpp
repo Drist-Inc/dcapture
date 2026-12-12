@@ -46,6 +46,10 @@ namespace driscord::media::detail {
     using Clock = utils::MetricsClock;
 
     namespace {
+        Clock::duration capture_interval(int fps) {
+            return std::chrono::round<Clock::duration>(std::chrono::duration<double>(1.0 / fps));
+        }
+
         uint64_t next_capture_id() {
             static std::atomic<uint64_t> id{0};
             return id.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -658,7 +662,7 @@ namespace driscord::media::detail {
             std::scoped_lock lock(mutex_);
             if ((!latest_native && !frame_.held_frame) ||
                 !frame_.heartbeat.should_repeat(CaptureHeartbeat::Clock::now(),
-                                                std::chrono::microseconds(1'000'000 / max_fps_.load()),
+                                                capture_interval(max_fps_.load()),
                                                 refresh_requested_.load(std::memory_order_relaxed)))
                 return;
         }
@@ -853,7 +857,7 @@ namespace driscord::media::detail {
             if (on_capture_paused_)
                 on_capture_paused_(paused);
         }
-        deadline = std::max(deadline + std::chrono::microseconds(1'000'000 / max_fps), Clock::now());
+        deadline = std::max(deadline + capture_interval(max_fps), Clock::now());
         if (wait_for_frame && !paused) {
             // Follow frame arrival; idle/paused capture keeps its periodic probes.
             if (wait_for_frame(deadline))

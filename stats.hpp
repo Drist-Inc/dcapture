@@ -1,11 +1,14 @@
 #pragma once
 
+#include "media/livekit_client.hpp"
 #include "media/media_config.hpp"
 #include "media/stats.hpp"
 #include "utils/metrics.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -54,6 +57,24 @@ namespace driscord::media {
                                 Cache& cache);
 
         std::unordered_map<std::string, Cache> cache_by_peer_;
+    };
+
+    class CallStatsTracker final {
+    public:
+        struct Snapshot {
+            VoiceCallStats voice;
+            std::map<std::string, ScreenStreamStats> screens;
+        };
+
+        explicit CallStatsTracker(std::function<std::string(const std::string&)> peer_key);
+        void reset_session();
+        Snapshot consume(LiveKitPort::Stats stats,
+                         const std::string& self,
+                         ScreenStatsTracker::TimePoint now = utils::MetricsClock::now());
+
+    private:
+        const std::function<std::string(const std::string&)> peer_key_;
+        ScreenStatsTracker screens_;
     };
 
 } // namespace driscord::media

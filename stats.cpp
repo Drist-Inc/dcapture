@@ -166,6 +166,66 @@ namespace {
 
 namespace driscord::media {
 
+    CallStatsTracker::CallStatsTracker(std::function<std::string(const std::string&)> peer_key)
+        : peer_key_(std::move(peer_key)) {}
+
+    void CallStatsTracker::reset_session() { screens_.reset_session(); }
+
+    CallStatsTracker::Snapshot
+    CallStatsTracker::consume(LiveKitPort::Stats stats, const std::string& self, ScreenStatsTracker::TimePoint now) {
+        auto voice_stats = stats.subscriber;
+        std::erase_if(voice_stats.inbound, [&](const auto& stream) {
+            const auto track = stats.received.find(stream.mid);
+            return track == stats.received.end() || track->second.info.source() != livekit::MICROPHONE;
+        });
+        Snapshot result;
+        result.voice = summarize_voice_stats(true, voice_stats);
+        result.voice.voice_server_region = std::move(stats.voice_server_region);
+        result.voice.connection_server_name = std::move(stats.connection_server_name);
+        result.voice.connection_region = std::move(stats.connection_region);
+        result.voice.connection_server_index = stats.connection_server_index;
+        const auto sent = stats.publisher.sent<OutboundAudio>();
+        result.voice.packets_sent = sent.packets_sent;
+        result.voice.bytes_sent = sent.bytes_sent;
+        std::set<std::string> screen_mids;
+        ScreenStatsTracker::Bindings published;
+        for (const auto& [mid, source] : stats.published) {
+            if (source == livekit::SCREEN_SHARE)
+                screen_mids.insert(mid);
+            if (source == livekit::SCREEN_SHARE || source == livekit::SCREEN_SHARE_AUDIO)
+                published[mid] = self;
+        }
+        summarize_screen_encoder(result.voice, stats.publisher, screen_mids);
+        ScreenStatsTracker::Bindings bindings;
+        ScreenStatsTracker::Peers watching;
+        for (const auto& [mid, track] : stats.received) {
+            if (track.info.source() == livekit::SCREEN_SHARE || track.info.source() == livekit::SCREEN_SHARE_AUDIO) {
+                const auto key = peer_key_(track.identity);
+                bindings[mid] = key;
+                watching.insert(key);
+            }
+        }
+        screens_.consume(stats.subscriber, bindings, watching, now);
+        screens_.consume_published(stats.publisher, self, published, now);
+        if (!self.empty())
+            result.screens[self] = screens_.poll(self, now);
+        for (const auto& key : watching) result.screens[key] = screens_.poll(key, now);
+        for (const auto& [mid, track] : stats.received) {
+            const auto frame = stats.frames.find(mid);
+            const auto found = result.screens.find(peer_key_(track.identity));
+            if (track.info.source() != livekit::SCREEN_SHARE || frame == stats.frames.end() ||
+                found == result.screens.end() || found->second.outgoing ||
+                now - frame->second.at > ScreenStatsTracker::kStaleAfter)
+                continue;
+            auto& video = found->second.video;
+            video.width = static_cast<uint32_t>(std::max(0, frame->second.encoded_width));
+            video.height = static_cast<uint32_t>(std::max(0, frame->second.encoded_height));
+            video.decoded_width = static_cast<uint32_t>(std::max(0, frame->second.width));
+            video.decoded_height = static_cast<uint32_t>(std::max(0, frame->second.height));
+        }
+        return result;
+    }
+
     ScreenStreamStats::Video
     screen_receive_video_stats(const InboundRtpStream& current, const InboundRtpStream* previous, double seconds) {
         const auto* video = current.video();

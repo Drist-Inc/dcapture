@@ -479,8 +479,11 @@ namespace driscord::media::detail {
         if (fresh) {
             auto pool = std::make_shared<D3d11TexturePool>(d3d, surface.Width, surface.Height);
             if (auto created = pool->create_external_slots(kCaptureTextureSlots); !created) {
-                RTC_LOG(LS_WARNING) << "WGC textures: " << describe("slots", created.error());
-                return Poll::Failed;
+                LOG_WARNING() << "WGC textures: " << describe("external slots", created.error())
+                              << ", copying capture frames";
+                route = Route::Copy;
+                textures.reset();
+                return copy(*source.Get(), view, frame);
             }
             textures = std::move(pool);
             textures_size = surface;

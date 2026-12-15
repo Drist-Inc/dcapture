@@ -286,23 +286,27 @@ namespace driscord::media::detail {
                 }
                 source.OnCaptureResult(result, std::move(frame));
             }
-        } callback(*this, dxgi_trace);
-        const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
-#if defined(RTC_ENABLE_WIN_WGC)
-            if (!dxgi_trace && (kind == DesktopCaptureKind::Screen ||
-                                (kind == DesktopCaptureKind::Window && window_method == WindowCaptureMethod::Wgc)))
-                callback.fallback = WindowCaptureCallback::Fallback::Available;
-#endif
-            auto started = make_capturer(kind,
-                                         dxgi_trace                           ? WindowCaptureMethod::Gdi
-                                         : kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc
-                                                                              : window_method);
+        } callback(*this, trace.enabled);
+        using Fallback = WindowCaptureCallback::Fallback;
+        const auto start_cpu = [&](WindowCaptureMethod method) -> std::unique_ptr<webrtc::DesktopCapturer> {
+            auto started = make_capturer(kind, method);
             if (!started || !started->SelectSource(source_id)) {
                 return nullptr;
             }
+            callback.fallback = method == WindowCaptureMethod::Wgc ? Fallback::Available : Fallback::Unavailable;
             started->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
             started->Start(&callback);
             return started;
+        };
+        const auto cpu_capturer = [&] {
+#if defined(RTC_ENABLE_WIN_WGC)
+            if (!dxgi_trace && (kind == DesktopCaptureKind::Screen || window_method == WindowCaptureMethod::Wgc)) {
+                if (auto started = start_cpu(WindowCaptureMethod::Wgc))
+                    return started;
+                LOG_WARNING() << "Windows Graphics Capture could not select the source, trying GDI";
+            }
+#endif
+            return start_cpu(WindowCaptureMethod::Gdi);
         };
         const auto hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Probe) : std::nullopt;
         auto device = hardware ? hardware->d3d : nullptr;
@@ -424,8 +428,44 @@ namespace driscord::media::detail {
             }
             LOG_ERROR() << "texture_probe: no result";
         };
-        const std::function<void()> cpu_probe = [&] { capturer->CaptureFrame(); };
         const auto window = reinterpret_cast<HWND>(static_cast<intptr_t>(source_id));
+        webrtc::DesktopSize window_size;
+        std::optional<Clock::time_point> restart_at;
+        const std::function<void()> cpu_probe = [&] {
+            if (kind == DesktopCaptureKind::Window && callback.fallback == Fallback::Available) {
+                // WebRTC can keep the old WGC surface or fail in Recreate on a resize.
+                // Keep repeating the held frame until the window settles.
+                RECT rect{};
+                if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) {
+                    callback.fallback = Fallback::Requested;
+                    return;
+                }
+                const webrtc::DesktopSize size(rect.right - rect.left, rect.bottom - rect.top);
+                if (size.is_empty()) {
+                    hold_.on_hidden();
+                    return;
+                }
+                if (!size.equals(window_size)) {
+                    if (!window_size.is_empty())
+                        restart_at = Clock::now() + kCaptureIdleRepeatEvery;
+                    window_size = size;
+                }
+                if (restart_at) {
+                    if (Clock::now() < *restart_at) {
+                        repeat_idle_frame(webrtc::TimeMicros());
+                        return;
+                    }
+                    restart_at.reset();
+                    auto replacement = start_cpu(WindowCaptureMethod::Wgc);
+                    if (!replacement) {
+                        callback.fallback = Fallback::Requested;
+                        return;
+                    }
+                    capturer = std::move(replacement);
+                }
+            }
+            capturer->CaptureFrame();
+        };
         auto deadline = Clock::now();
         do {
             // Closing to the tray can leave the window handle alive.
@@ -488,17 +528,12 @@ namespace driscord::media::detail {
                     break;
                 }
             }
-            if (capturer && callback.fallback == WindowCaptureCallback::Fallback::Requested) {
-                callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
-                LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
-                capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
-                if (!capturer || !capturer->SelectSource(source_id)) {
-                    capturer.reset();
+            if (capturer && callback.fallback == Fallback::Requested) {
+                LOG_WARNING() << "Windows Graphics Capture failed, trying GDI";
+                capturer = start_cpu(WindowCaptureMethod::Gdi);
+                if (!capturer) {
                     OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
                     break;
-                } else {
-                    capturer->SetMaxFrameRate(static_cast<uint32_t>(max_fps));
-                    capturer->Start(&callback);
                 }
             }
             const bool running = capture_tick(textures ? texture_probe : cpu_probe, hidden, max_fps, deadline);

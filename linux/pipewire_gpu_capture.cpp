@@ -19,6 +19,7 @@ namespace driscord::media::detail {
             return false;
 
         uint64_t generation = 0;
+        uint64_t thumbnail_generation = 0;
         std::optional<Clock::time_point> received;
         {
             std::scoped_lock lock(mutex_);
@@ -41,18 +42,22 @@ namespace driscord::media::detail {
                 last_received_ = *received;
             }
 
-            if (rate_.ShouldDropFrame(webrtc::TimeNanos())) {
+            const auto now = webrtc::TimeNanos();
+            if (rate_.ShouldDropFrame(now)) {
                 ++diagnostic_metrics_.rate_limited;
                 if (stats_)
                     ++stats_->rate_limited;
                 return true;
             }
+            if (!thumbnail_ && now / 1000 >= thumbnail_after_us_)
+                thumbnail_generation = thumbnail_generation_;
         }
 
         const auto target =
             fit_nv12_within(frame.content.width(), frame.content.height(), max_size_.width, max_size_.height);
         const auto conversion_started = received ? Clock::now() : Clock::time_point{};
-        auto converted = converter_->convert(frame, target);
+        BgraVideoFrameView thumbnail{};
+        auto converted = converter_->convert(frame, target, thumbnail_generation ? &thumbnail : nullptr);
         const auto conversion_finished = received ? Clock::now() : Clock::time_point{};
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> released;
         std::unique_lock lock(mutex_);
@@ -96,6 +101,11 @@ namespace driscord::media::detail {
                 ++stats_->replaced;
             released = std::move(latest_);
             latest_ = std::move(*converted);
+            // A newer video frame may replace latest_ before the capture thread polls.
+            if (thumbnail_generation && thumbnail_generation == thumbnail_generation_)
+                thumbnail_ = Thumbnail{std::move(thumbnail)};
+            else if (thumbnail_)
+                thumbnail_->superseded = true;
             latest_generation_ = measured ? generation : 0;
             if (measured)
                 latest_received_ = *received;
@@ -104,7 +114,16 @@ namespace driscord::media::detail {
         return true;
     }
 
-    PipeWireGpuCapture::Poll PipeWireGpuCapture::poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame) {
+    void PipeWireGpuCapture::request_thumbnail(uint64_t generation, int64_t after_us) {
+        std::scoped_lock lock(mutex_);
+        if (thumbnail_generation_ != generation)
+            thumbnail_.reset();
+        thumbnail_generation_ = generation;
+        thumbnail_after_us_ = after_us;
+    }
+
+    PipeWireGpuCapture::Poll PipeWireGpuCapture::poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                                      std::optional<Thumbnail>* thumbnail) {
         std::scoped_lock lock(mutex_);
         if (state_ == State::Failed) {
             state_ = State::FailureReported;
@@ -114,6 +133,11 @@ namespace driscord::media::detail {
             return Poll::NoFrame;
 
         frame = std::move(latest_);
+        if (thumbnail) {
+            *thumbnail = std::exchange(thumbnail_, std::nullopt);
+            if (*thumbnail)
+                thumbnail_generation_ = 0;
+        }
         ++diagnostic_metrics_.consumed;
         if (stats_ && latest_generation_ == metrics_generation_) {
             ++stats_->consumed;

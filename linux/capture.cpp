@@ -13,6 +13,7 @@
 
 #include "libyuv/convert_argb.h"
 #include "modules/desktop_capture/linux/wayland/base_capturer_pipewire.h"
+#include "modules/desktop_capture/linux/wayland/egl_dmabuf.h"
 #include "rtc_base/time_utils.h"
 #include <glib.h>
 
@@ -195,10 +196,28 @@ namespace {
     };
 
     std::unique_ptr<webrtc::DesktopCapturer> portal_capturer(DmaBufRegistration& registration,
-                                                             webrtc::SharedScreenCastStream::DmaBufConsumer* consumer) {
+                                                             webrtc::SharedScreenCastStream::DmaBufConsumer* consumer,
+                                                             int64_t adapter) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         options.set_allow_pipewire(true);
         options.set_prefer_cursor_embedded(true);
+        // A Mesa Wayland display can lack the modifiers of the NVIDIA output.
+        if (auto egl = webrtc::EglDmaBuf::CreateDefault()) {
+            auto id = static_cast<dev_t>(adapter);
+            if (!id) {
+                const auto devices = egl->GetDevices();
+                if (devices.size() == 1)
+                    id = devices.front();
+            }
+            if (id) {
+                auto* device = egl->GetRenderDevice(id);
+                if (device && device->EnsureInitialized() && egl->SetPreferredRenderDevice(id))
+                    LOG_INFO() << "Screen capture: PipeWire DRM device " << id;
+                else
+                    LOG_WARNING() << "Screen capture: DRM device " << id << " unavailable, using default EGL display";
+            }
+            options.set_screencast_stream(webrtc::SharedScreenCastStream::CreateWithEglDmaBuf(std::move(egl)));
+        }
         registration.attach(options.screencast_stream(), consumer);
         return webrtc::DesktopCapturer::CreateGenericCapturer(options);
     }
@@ -262,9 +281,7 @@ namespace driscord::media::detail {
     }
 
     std::unique_ptr<webrtc::DesktopCapturer>
-    DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
-                                      [[maybe_unused]] WindowCaptureMethod window_method,
-                                      [[maybe_unused]] std::function<void(const webrtc::DesktopFrame&)> on_preview) {
+    DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
             case DesktopCaptureKind::Screen:
@@ -274,8 +291,8 @@ namespace driscord::media::detail {
                 return webrtc::DesktopCapturer::CreateWindowCapturer(options);
             case DesktopCaptureKind::Portal: {
 #if defined(WEBRTC_USE_PIPEWIRE)
-                DmaBufRegistration registration;
-                return portal_capturer(registration, nullptr);
+                options.set_allow_pipewire(true);
+                return webrtc::DesktopCapturer::CreateGenericCapturer(options);
 #else
                 return nullptr;
 #endif
@@ -303,6 +320,14 @@ namespace driscord::media::detail {
         };
         std::shared_ptr<PipeWireGpuCapture> gpu;
         int64_t gpu_adapter = 0;
+        const auto request_thumbnail = [&] {
+            constexpr auto tolerance_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
+            const auto generation = remote_preview_.mode == PreviewMode::Remote ? remote_preview_.generation.load() : 0;
+            gpu->request_thumbnail(generation, remote_preview_.deadline_us.value_or(0) - tolerance_us);
+            return generation;
+        };
+        uint64_t requested = 0;
         if (const auto device =
                 kind == DesktopCaptureKind::Portal ? nvenc_device(GpuDeviceRequest::Probe) : std::nullopt) {
             const auto driver = load_cuda_driver();
@@ -314,6 +339,7 @@ namespace driscord::media::detail {
                     max_size = {frame_.max_resolution.first, frame_.max_resolution.second};
                 }
                 gpu = std::make_shared<PipeWireGpuCapture>(std::move(*converter), max_size, max_fps);
+                requested = request_thumbnail();
                 wait_for_frame = [&](auto deadline) {
                     if (gpu->active())
                         return gpu->wait_until(deadline);
@@ -328,7 +354,7 @@ namespace driscord::media::detail {
             }
         }
         DmaBufRegistration registration;
-        auto capturer = kind == DesktopCaptureKind::Portal ? portal_capturer(registration, gpu.get())
+        auto capturer = kind == DesktopCaptureKind::Portal ? portal_capturer(registration, gpu.get(), gpu_adapter)
                                                            : make_capturer(kind, window_method);
 #else
         auto capturer = make_capturer(kind, window_method);
@@ -373,79 +399,97 @@ namespace driscord::media::detail {
         const auto display = kind == DesktopCaptureKind::Window ? webrtc::SharedXDisplay::CreateDefault() : nullptr;
 #endif
 #if defined(WEBRTC_USE_PIPEWIRE)
-        uint64_t previewed_generation = preview_refresh_generation_;
-        const auto cpu_preview = [&](const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
-                                     int64_t timestamp_us) {
-            const auto size = preview_size(frame->width(), frame->height());
-            if (size.width <= 1 || size.height <= 1)
-                return;
-            const auto scaled = frame->Scale(size.width, size.height);
-            auto types = std::array{webrtc::VideoFrameBuffer::Type::kNV12};
-            const auto mapped = scaled && scaled->type() == webrtc::VideoFrameBuffer::Type::kNative
-                                    ? scaled->GetMappedFrameBuffer(types)
-                                    : scaled;
-            if (!mapped || mapped->type() != webrtc::VideoFrameBuffer::Type::kNV12)
-                return;
-            const auto* nv12 = mapped->GetNV12();
-            const int row_bytes = nv12->width() * 4;
-            auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * nv12->height());
-            if (libyuv::NV12ToARGBMatrix(nv12->DataY(),
-                                         nv12->StrideY(),
-                                         nv12->DataUV(),
-                                         nv12->StrideUV(),
-                                         pixels->data(),
-                                         row_bytes,
-                                         &libyuv::kYuvH709Constants,
-                                         nv12->width(),
-                                         nv12->height()) != 0)
-                return;
-            publish_preview(BgraVideoFrameView{
-                .data = pixels->data(),
-                .stride = row_bytes,
-                .width = nv12->width(),
-                .height = nv12->height(),
-                .timestamp_us = timestamp_us,
-                .keep_alive = pixels,
-            });
-        };
-        const auto preview = [&](const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us) {
-            const uint64_t generation = preview_refresh_generation_;
-            if (!preview_due(timestamp_us))
-                return;
-            previewed_generation = generation;
-            const auto* cuda = CudaFrameBuffer::from(*frame);
-            const auto route =
-                cuda ? choose_preview_route(preview_mode_.load(), gpu_adapter, render_adapter_ ? render_adapter_() : 0)
-                     : PreviewRoute::Cpu;
-            switch (route) {
-                case PreviewRoute::Gpu:
-                    publish_preview(cuda->gpu_view(timestamp_us));
+        const auto cpu_preview =
+            [&](PreviewMode mode, const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us) {
+                const auto size = preview_size(mode, frame->width(), frame->height());
+                if (size.width <= 1 || size.height <= 1)
                     return;
-                case PreviewRoute::Cpu:
-                    cpu_preview(frame, timestamp_us);
+                const auto scaled = frame->Scale(size.width, size.height);
+                auto types = std::array{webrtc::VideoFrameBuffer::Type::kNV12};
+                const auto mapped = scaled && scaled->type() == webrtc::VideoFrameBuffer::Type::kNative
+                                        ? scaled->GetMappedFrameBuffer(types)
+                                        : scaled;
+                if (!mapped || mapped->type() != webrtc::VideoFrameBuffer::Type::kNV12)
                     return;
-            }
-            LOG_ERROR() << "Screen capture: invalid preview route " << static_cast<int>(route);
-        };
+                const auto* nv12 = mapped->GetNV12();
+                const int row_bytes = nv12->width() * 4;
+                auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * nv12->height());
+                if (libyuv::NV12ToARGBMatrix(nv12->DataY(),
+                                             nv12->StrideY(),
+                                             nv12->DataUV(),
+                                             nv12->StrideUV(),
+                                             pixels->data(),
+                                             row_bytes,
+                                             &libyuv::kYuvH709Constants,
+                                             nv12->width(),
+                                             nv12->height()) != 0)
+                    return;
+                publish_preview(mode,
+                                BgraVideoFrameView{
+                                    .data = pixels->data(),
+                                    .stride = row_bytes,
+                                    .width = nv12->width(),
+                                    .height = nv12->height(),
+                                    .timestamp_us = timestamp_us,
+                                    .keep_alive = pixels,
+                                });
+            };
+        const auto preview =
+            [&](const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame, int64_t timestamp_us, bool fresh) {
+                const auto local = local_preview_.mode.load();
+                if (preview_due(local, timestamp_us, fresh)) {
+                    const auto* cuda = CudaFrameBuffer::from(*frame);
+                    if (cuda && choose_preview_route(local, gpu_adapter, render_adapter_ ? render_adapter_() : 0) ==
+                                    PreviewRoute::Gpu)
+                        publish_preview(local, cuda->gpu_view(timestamp_us));
+                    else
+                        cpu_preview(local, frame, timestamp_us);
+                }
+            };
+        // An empty poll can mean the next DMA-BUF is still being converted.
+        std::optional<int64_t> idle_since_us;
         const auto poll_gpu = [&] {
             webrtc::scoped_refptr<webrtc::VideoFrameBuffer> frame;
-            const auto polled = gpu->poll(frame);
+            std::optional<PipeWireGpuCapture::Thumbnail> thumbnail;
+            const auto polled = gpu->poll(frame, &thumbnail);
             switch (polled) {
                 case PipeWireGpuCapture::Poll::Frame: {
                     const auto timestamp_us = webrtc::TimeMicros();
                     latest_native_frame = frame;
                     hold_.on_live(CaptureHold::Clock::now());
                     (void) submit_native(frame, timestamp_us);
-                    preview(frame, timestamp_us);
+                    preview(frame, timestamp_us, true);
+                    idle_since_us.reset();
+                    if (remote_preview_.mode == PreviewMode::Remote)
+                        remote_preview_.pending_us = timestamp_us;
+                    if (thumbnail && requested == remote_preview_.generation &&
+                        preview_due(PreviewMode::Remote, timestamp_us, true)) {
+                        if (thumbnail->pixels.data) {
+                            thumbnail->pixels.timestamp_us = timestamp_us;
+                            publish_preview(PreviewMode::Remote, std::move(thumbnail->pixels));
+                            if (thumbnail->superseded)
+                                remote_preview_.pending_us = timestamp_us;
+                        } else {
+                            cpu_preview(PreviewMode::Remote, frame, timestamp_us);
+                        }
+                    }
+                    requested = request_thumbnail();
                     return;
                 }
                 case PipeWireGpuCapture::Poll::NoFrame: {
-                    if (!latest_native_frame)
+                    if (!latest_native_frame) {
+                        requested = request_thumbnail();
                         return;
+                    }
                     const auto timestamp_us = webrtc::TimeMicros();
                     hold_.on_live(CaptureHold::Clock::now());
-                    if (previewed_generation != preview_refresh_generation_)
-                        preview(latest_native_frame, timestamp_us);
+                    preview(latest_native_frame, timestamp_us, false);
+                    if (!idle_since_us)
+                        idle_since_us = timestamp_us;
+                    if (timestamp_us - *idle_since_us >= 1'000'000 / max_fps &&
+                        preview_due(PreviewMode::Remote, timestamp_us, false))
+                        cpu_preview(PreviewMode::Remote, latest_native_frame, timestamp_us);
+                    requested = request_thumbnail();
                     repeat_idle_frame(timestamp_us, latest_native_frame);
                     return;
                 }

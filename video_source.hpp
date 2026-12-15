@@ -59,7 +59,7 @@ namespace driscord::media::detail {
         using PausedCallback = std::function<void(bool paused)>;
         using GpuDeviceProvider = std::function<std::optional<HardwareDevice>(GpuDeviceRequest)>;
         using AdapterProvider = std::function<int64_t()>;
-        using PreviewCallback = std::function<void(VideoFrameView frame)>;
+        using PreviewCallback = std::function<void(PreviewMode, VideoFrameView)>;
 
         enum class Preview
         {
@@ -151,18 +151,9 @@ namespace driscord::media::detail {
         void record_capture_drop(CaptureDrop reason);
         void log_capture_summary(bool final = false);
 
-        enum class LocalPreviewMode
-        {
-            Disabled,
-            Bounded,
-            FullResolution,
-        };
-
 #if !defined(__ANDROID__)
         static std::unique_ptr<webrtc::DesktopCapturer>
-        make_capturer(DesktopCaptureKind kind,
-                      WindowCaptureMethod window_method = WindowCaptureMethod::Gdi,
-                      std::function<void(const webrtc::DesktopFrame&)> on_preview = {});
+        make_capturer(DesktopCaptureKind kind, WindowCaptureMethod window_method = WindowCaptureMethod::Gdi);
         void run_capture(DesktopCaptureKind kind,
                          webrtc::DesktopCapturer::SourceId source_id,
                          int max_fps,
@@ -180,12 +171,22 @@ namespace driscord::media::detail {
         bool publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
                                   const Adaptation& adaptation,
                                   int64_t timestamp_us);
-        bool matches_held_source(int width, int height);
-        bool preview_due(int64_t timestamp_us);
-        FrameSize preview_size(int width, int height) const;
-        void update_preview_mode();
-        void publish_preview(std::span<const uint8_t> bgra, int width, int height, int stride, int64_t timestamp_us);
-        void publish_preview(VideoFrameView frame);
+        void repeat_thumbnail(int64_t timestamp_us);
+        struct PreviewOutput {
+            std::atomic<PreviewMode> mode{PreviewMode::Disabled};
+            std::atomic<uint64_t> generation{0};
+            uint64_t scheduled = 0;
+            uint64_t delivered = 0;
+            std::optional<int64_t> pending_us;
+            std::optional<int64_t> last_timestamp_us;
+            std::optional<int64_t> deadline_us;
+            int deadline_fps = 0;
+            void reset();
+        };
+        bool preview_due(PreviewMode mode, int64_t timestamp_us, bool fresh);
+        static FrameSize preview_size(PreviewMode mode, int width, int height);
+        void publish_preview(const BgraVideoFrameView& frame, bool fresh = true);
+        void publish_preview(PreviewMode mode, VideoFrameView frame);
 
         using PreviewPixels = std::shared_ptr<std::vector<uint8_t>>;
         PreviewPixels acquire_preview_pixels(size_t size);
@@ -219,12 +220,7 @@ namespace driscord::media::detail {
         std::function<std::optional<CaptureMetrics>()> capture_diagnostics_;
         std::optional<CaptureMetrics> previous_capture_diagnostics_;
 
-        struct PreviewRuntime {
-            std::optional<int64_t> last_timestamp_us;
-            std::optional<int64_t> deadline_us;
-            int deadline_fps = 0;
-            std::array<PreviewPixels, 3> pool;
-        };
+        std::array<PreviewPixels, 3> preview_pool_;
 
         struct FrameState {
             std::pair<int, int> input_size{0, 0};
@@ -241,14 +237,14 @@ namespace driscord::media::detail {
         const AdapterProvider render_adapter_;
         const PreviewCallback on_preview_;
 
-        std::atomic<PreviewMode> preview_mode_{PreviewMode::Disabled};
+        PreviewOutput local_preview_;
+        PreviewOutput remote_preview_;
+        std::optional<BgraVideoFrameView> latest_thumbnail_;
         std::atomic<int> local_preview_fps_{kDefaultLocalPreviewFps};
-        std::atomic<uint64_t> preview_refresh_generation_{0};
-        PreviewRuntime preview_runtime_;
+        DesktopCaptureKind capture_kind_ = DesktopCaptureKind::Screen;
+        bool had_cursor_ = false;
 
         std::mutex mutex_;
-        LocalPreviewMode local_preview_mode_ = LocalPreviewMode::Disabled;
-        bool remote_preview_enabled_ = false;
         std::function<std::optional<CaptureMetrics>(bool)> capture_metrics_;
         FrameState frame_;
 

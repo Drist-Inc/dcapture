@@ -70,9 +70,7 @@ namespace driscord::media::detail {
     }
 
     std::unique_ptr<webrtc::DesktopCapturer>
-    DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
-                                      [[maybe_unused]] WindowCaptureMethod window_method,
-                                      [[maybe_unused]] std::function<void(const webrtc::DesktopFrame&)> on_preview) {
+    DesktopVideoSource::make_capturer(DesktopCaptureKind kind, [[maybe_unused]] WindowCaptureMethod window_method) {
         request_screen_capture_access();
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         switch (kind) {
@@ -145,57 +143,56 @@ namespace driscord::media::detail {
         }
         ready(true);
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest;
-        uint64_t previewed_generation = preview_refresh_generation_;
         bool readback_failed = false;
-        const auto read_preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
-            const auto size = preview_size(frame.width(), frame.height());
+        CvPreviewTransfer transfer;
+        const auto read_preview = [&](PreviewMode mode, webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
+            const auto size = preview_size(mode, frame.width(), frame.height());
             if (size.width <= 1 || size.height <= 1)
                 return;
-            const auto view = size.width == frame.width() && size.height == frame.height()
-                                  ? webrtc::scoped_refptr<webrtc::VideoFrameBuffer>(&frame)
-                                  : frame.Scale(size.width, size.height);
-            std::array types{webrtc::VideoFrameBuffer::Type::kNV12};
-            const auto mapped = view ? view->GetMappedFrameBuffer(types) : nullptr;
-            const auto* nv12 = mapped ? mapped->GetNV12() : nullptr;
             const int row_bytes = size.width * 4;
             auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
-            if (!nv12 || libyuv::NV12ToARGBMatrix(nv12->DataY(),
-                                                  nv12->StrideY(),
-                                                  nv12->DataUV(),
-                                                  nv12->StrideUV(),
-                                                  pixels->data(),
-                                                  row_bytes,
-                                                  &libyuv::kYuvH709Constants,
-                                                  size.width,
-                                                  size.height) != 0) {
-                if (!std::exchange(readback_failed, true))
-                    LOG_WARNING() << "Screen capture: cannot read the ScreenCaptureKit frame for the preview";
-                return;
+            const auto* native = CvPixelFrameBuffer::from(frame);
+            if (!native || !transfer.read(*native, size, *pixels)) {
+                const auto view = size.width == frame.width() && size.height == frame.height()
+                                      ? webrtc::scoped_refptr<webrtc::VideoFrameBuffer>(&frame)
+                                      : frame.Scale(size.width, size.height);
+                std::array types{webrtc::VideoFrameBuffer::Type::kNV12};
+                const auto mapped = view ? view->GetMappedFrameBuffer(types) : nullptr;
+                const auto* nv12 = mapped ? mapped->GetNV12() : nullptr;
+                if (!nv12 || libyuv::NV12ToARGBMatrix(nv12->DataY(),
+                                                      nv12->StrideY(),
+                                                      nv12->DataUV(),
+                                                      nv12->StrideUV(),
+                                                      pixels->data(),
+                                                      row_bytes,
+                                                      &libyuv::kYuvH709Constants,
+                                                      size.width,
+                                                      size.height) != 0) {
+                    if (!std::exchange(readback_failed, true))
+                        LOG_WARNING() << "Screen capture: cannot read the ScreenCaptureKit frame for the preview";
+                    return;
+                }
             }
-            publish_preview(BgraVideoFrameView{
-                .data = pixels->data(),
-                .stride = row_bytes,
-                .width = size.width,
-                .height = size.height,
-                .timestamp_us = timestamp_us,
-                .keep_alive = pixels,
-            });
+            publish_preview(mode,
+                            BgraVideoFrameView{
+                                .data = pixels->data(),
+                                .stride = row_bytes,
+                                .width = size.width,
+                                .height = size.height,
+                                .timestamp_us = timestamp_us,
+                                .keep_alive = pixels,
+                            });
         };
-        const auto preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us) {
-            if (!preview_due(timestamp_us))
-                return;
-            previewed_generation = preview_refresh_generation_;
-            const auto route = choose_preview_route(preview_mode_.load(), 1, 1);
-            switch (route) {
-                case PreviewRoute::Gpu:
-                    if (const auto* pixels = CvPixelFrameBuffer::from(frame))
-                        publish_preview(pixels->gpu_view(timestamp_us));
-                    return;
-                case PreviewRoute::Cpu:
-                    read_preview(frame, timestamp_us);
-                    return;
+        const auto preview = [&](webrtc::VideoFrameBuffer& frame, int64_t timestamp_us, bool fresh) {
+            const auto local = local_preview_.mode.load();
+            if (preview_due(local, timestamp_us, fresh)) {
+                if (const auto* pixels = CvPixelFrameBuffer::from(frame))
+                    publish_preview(local, pixels->gpu_view(timestamp_us));
+                else
+                    read_preview(local, frame, timestamp_us);
             }
-            LOG_ERROR() << "Screen capture: no preview route " << static_cast<int>(route);
+            if (preview_due(PreviewMode::Remote, timestamp_us, fresh))
+                read_preview(PreviewMode::Remote, frame, timestamp_us);
         };
         const std::function<void()> sck_probe = [&] {
             const auto now = CaptureHold::Clock::now();
@@ -207,7 +204,7 @@ namespace driscord::media::detail {
                     hold_.on_live(now);
                     const auto timestamp_us = webrtc::TimeMicros();
                     (void) submit_native(frame, timestamp_us);
-                    preview(*frame, timestamp_us);
+                    preview(*frame, timestamp_us, true);
                     return;
                 }
                 case SckCapture::Poll::NoFrame: {
@@ -217,8 +214,7 @@ namespace driscord::media::detail {
                     }
                     hold_.on_live(now);
                     const auto timestamp_us = webrtc::TimeMicros();
-                    if (previewed_generation != preview_refresh_generation_)
-                        preview(*latest, timestamp_us);
+                    preview(*latest, timestamp_us, false);
                     repeat_idle_frame(timestamp_us, latest);
                     return;
                 }

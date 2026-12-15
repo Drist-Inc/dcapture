@@ -33,8 +33,6 @@ namespace driscord::media::detail {
                 return PreviewRoute::Gpu;
             case PreviewMode::Disabled:
             case PreviewMode::Remote:
-            case PreviewMode::BoundedAndRemote:
-            case PreviewMode::FullResolutionAndRemote:
                 return PreviewRoute::Cpu;
         }
 

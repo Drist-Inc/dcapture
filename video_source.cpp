@@ -141,7 +141,7 @@ namespace driscord::media::detail {
     DesktopVideoSource::PreviewBufferMetrics DesktopVideoSource::preview_buffer_metrics() {
         std::scoped_lock lock(mutex_, preview_accounting_->mutex);
         auto result = preview_accounting_->metrics;
-        for (const auto& slot : preview_runtime_.pool) result.occupied_slots += slot && slot.use_count() > 1;
+        for (const auto& slot : preview_pool_) result.occupied_slots += slot && slot.use_count() > 1;
         return result;
     }
 
@@ -285,7 +285,7 @@ namespace driscord::media::detail {
         record_capture_frame(FrameOrigin::Fresh, width, height, false);
 
         if (preview == Preview::Include)
-            publish_preview(bgra, width, height, stride, timestamp_us);
+            publish_preview(BgraVideoFrameView{bgra.data(), stride, width, height, timestamp_us, {}});
 
         std::pair<int, int> limits;
         {
@@ -405,12 +405,9 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::set_preview_enabled(bool enabled, bool full_resolution) {
-        std::scoped_lock lock(mutex_);
-        local_preview_mode_ = enabled ? (full_resolution ? LocalPreviewMode::FullResolution : LocalPreviewMode::Bounded)
-                                      : LocalPreviewMode::Disabled;
-        update_preview_mode();
-        if (enabled)
-            ++preview_refresh_generation_;
+        local_preview_.mode =
+            enabled ? (full_resolution ? PreviewMode::FullResolution : PreviewMode::Bounded) : PreviewMode::Disabled;
+        ++local_preview_.generation;
     }
 
     void DesktopVideoSource::set_local_preview_fps(int fps) {
@@ -422,40 +419,26 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::set_remote_preview_enabled(bool enabled) {
-        std::scoped_lock lock(mutex_);
-        if (remote_preview_enabled_ == enabled)
-            return;
-        remote_preview_enabled_ = enabled;
-        update_preview_mode();
+        const auto mode = enabled ? PreviewMode::Remote : PreviewMode::Disabled;
+        if (remote_preview_.mode.exchange(mode) != mode)
+            ++remote_preview_.generation;
     }
 
-    void DesktopVideoSource::update_preview_mode() {
-        const auto next = [this] {
-            switch (local_preview_mode_) {
-                case LocalPreviewMode::Disabled:
-                    return remote_preview_enabled_ ? PreviewMode::Remote : PreviewMode::Disabled;
-                case LocalPreviewMode::Bounded:
-                    return remote_preview_enabled_ ? PreviewMode::BoundedAndRemote : PreviewMode::Bounded;
-                case LocalPreviewMode::FullResolution:
-                    return remote_preview_enabled_ ? PreviewMode::FullResolutionAndRemote : PreviewMode::FullResolution;
-            }
-            LOG_ERROR() << "update_preview_mode: invalid local preview mode " << static_cast<int>(local_preview_mode_);
-            return PreviewMode::Disabled;
-        }();
-        if (preview_mode_.exchange(next) != next)
-            ++preview_refresh_generation_;
+    void DesktopVideoSource::PreviewOutput::reset() {
+        last_timestamp_us.reset();
+        deadline_us.reset();
+        deadline_fps = 0;
+        scheduled = delivered = 0;
+        pending_us.reset();
     }
 
-    FrameSize DesktopVideoSource::preview_size(int width, int height) const {
-        const auto mode = preview_mode_.load();
+    FrameSize DesktopVideoSource::preview_size(PreviewMode mode, int width, int height) {
         switch (mode) {
             case PreviewMode::Remote:
                 return fit_within(width, height, kRemotePreviewMaxWidth, kRemotePreviewMaxHeight);
             case PreviewMode::Bounded:
-            case PreviewMode::BoundedAndRemote:
                 return fit_within(width, height, kLocalPreviewMaxWidth, kLocalPreviewMaxHeight);
             case PreviewMode::FullResolution:
-            case PreviewMode::FullResolutionAndRemote:
                 return {width, height};
             case PreviewMode::Disabled:
                 return {};
@@ -464,61 +447,72 @@ namespace driscord::media::detail {
         return {};
     }
 
-    bool DesktopVideoSource::preview_due(int64_t timestamp_us) {
-        const auto mode = preview_mode_.load();
+    bool DesktopVideoSource::preview_due(PreviewMode mode, int64_t timestamp_us, bool fresh) {
         if (mode == PreviewMode::Disabled || !on_preview_ || timestamp_us < 0)
             return false;
+        auto& output = mode == PreviewMode::Remote ? remote_preview_ : local_preview_;
+        const auto generation = output.generation.load();
+        // Keep the final change if the desktop goes idle between two preview ticks.
+        if (output.mode != mode)
+            return false;
+        if (fresh)
+            output.pending_us = timestamp_us;
+        if (!output.pending_us && output.delivered == generation && (mode != PreviewMode::Remote || latest_thumbnail_))
+            return false;
+
         const int capture_fps = max_fps_.load(std::memory_order_relaxed);
-        const int local_preview_fps = local_preview_fps_.load(std::memory_order_relaxed);
-        const auto fps = [mode, local_preview_fps, capture_fps] {
-            switch (mode) {
-                case PreviewMode::Remote:
-                    return kRemotePreviewMaxFps;
-                case PreviewMode::Bounded:
-                case PreviewMode::FullResolution:
-                case PreviewMode::BoundedAndRemote:
-                case PreviewMode::FullResolutionAndRemote:
-                    return std::min(local_preview_fps == kLocalPreviewFollowsStream ? capture_fps : local_preview_fps,
-                                    capture_fps);
-                case PreviewMode::Disabled:
-                    return 0;
-            }
-            LOG_ERROR() << "preview_due: invalid preview mode " << static_cast<int>(mode);
-            return 0;
-        }();
+        const int local_fps = local_preview_fps_.load(std::memory_order_relaxed);
+        const int fps = mode == PreviewMode::Remote               ? kRemotePreviewMaxFps
+                        : local_fps == kLocalPreviewFollowsStream ? capture_fps
+                                                                  : std::min(local_fps, capture_fps);
         if (fps <= 0)
             return false;
         const auto interval_us = 1'000'000 / fps;
-        if (!preview_runtime_.deadline_us || preview_runtime_.deadline_fps != fps)
-            preview_runtime_.deadline_us =
-                preview_runtime_.last_timestamp_us ? *preview_runtime_.last_timestamp_us + interval_us : timestamp_us;
-        preview_runtime_.deadline_fps = fps;
+        if (!output.deadline_us || output.deadline_fps != fps || output.scheduled != generation)
+            output.deadline_us = output.last_timestamp_us ? *output.last_timestamp_us + interval_us : timestamp_us;
+        if (output.scheduled != generation && timestamp_us > *output.deadline_us)
+            output.deadline_us = timestamp_us;
+        output.deadline_fps = fps;
         constexpr auto tolerance_us =
             std::chrono::duration_cast<std::chrono::microseconds>(kRemotePreviewJitterTolerance).count();
-        if (timestamp_us < *preview_runtime_.deadline_us - tolerance_us)
+        if (timestamp_us < *output.deadline_us - tolerance_us)
             return false;
-        const auto missed = std::max<int64_t>(0, (timestamp_us - *preview_runtime_.deadline_us) / interval_us);
-        *preview_runtime_.deadline_us += (missed + 1) * interval_us;
-        preview_runtime_.last_timestamp_us = timestamp_us;
+        const auto missed = std::max<int64_t>(0, (timestamp_us - *output.deadline_us) / interval_us);
+        *output.deadline_us += (missed + 1) * interval_us;
+        output.last_timestamp_us = timestamp_us;
+        output.scheduled = generation;
         return true;
     }
 
-    void DesktopVideoSource::publish_preview(std::span<const uint8_t> bgra,
-                                             int width,
-                                             int height,
-                                             int stride,
-                                             int64_t timestamp_us) {
-        if (width <= 1 || height <= 1 || width > std::numeric_limits<int>::max() / 4 || stride < width * 4 ||
-            bgra.size() / static_cast<size_t>(height) < static_cast<size_t>(stride) || !preview_due(timestamp_us)) {
+    void DesktopVideoSource::publish_preview(const BgraVideoFrameView& frame, bool fresh) {
+        if (!frame.data || frame.width <= 1 || frame.height <= 1 || frame.width > std::numeric_limits<int>::max() / 4 ||
+            frame.stride < frame.width * 4)
+            return;
+        const auto local_mode = local_preview_.mode.load();
+        const bool local = preview_due(local_mode, frame.timestamp_us, fresh);
+        const bool remote = preview_due(PreviewMode::Remote, frame.timestamp_us, fresh);
+        if (!local && !remote)
+            return;
+
+        // If both are due, the thumbnail worker can scale the same owned pixels.
+        const auto deliver = [&](const BgraVideoFrameView& owned) {
+            if (local)
+                publish_preview(local_mode, owned);
+            if (remote)
+                publish_preview(PreviewMode::Remote, owned);
+        };
+        const auto& [bgra, stride, width, height, timestamp_us, owner] = frame;
+        const auto size = preview_size(local ? local_mode : PreviewMode::Remote, width, height);
+        if (owner && size.width == width && size.height == height) {
+            deliver(frame);
             return;
         }
-        const auto size = preview_size(width, height);
         if (size.width <= 0 || size.height <= 0)
             return;
         const int row_bytes = size.width * 4;
         auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
         if (size.width != width || size.height != height) {
-            if (libyuv::ARGBScale(bgra.data(),
+            if (libyuv::ARGBScale(bgra,
                                   stride,
                                   width,
                                   height,
@@ -531,11 +525,11 @@ namespace driscord::media::detail {
         } else {
             for (int row = 0; row < height; ++row) {
                 std::memcpy(pixels->data() + static_cast<size_t>(row) * row_bytes,
-                            bgra.data() + static_cast<size_t>(row) * stride,
+                            bgra + static_cast<size_t>(row) * stride,
                             row_bytes);
             }
         }
-        publish_preview(BgraVideoFrameView{
+        deliver(BgraVideoFrameView{
             .data = pixels->data(),
             .stride = row_bytes,
             .width = size.width,
@@ -586,11 +580,11 @@ namespace driscord::media::detail {
                                << " live_bytes=" << remaining.live_bytes;
             });
         };
-        for (auto& slot : preview_runtime_.pool) {
+        for (auto& slot : preview_pool_) {
             if (slot && slot.use_count() == 1 && slot->size() == size)
                 return slot;
         }
-        for (auto& slot : preview_runtime_.pool) {
+        for (auto& slot : preview_pool_) {
             if (!slot || slot.use_count() == 1) {
                 slot = allocate(false);
                 return slot;
@@ -599,21 +593,25 @@ namespace driscord::media::detail {
         return allocate(true);
     }
 
-    void DesktopVideoSource::publish_preview(VideoFrameView frame) {
-        const auto mode = preview_mode_.load();
-        if (mode == PreviewMode::Disabled || !on_preview_)
+    void DesktopVideoSource::publish_preview(PreviewMode mode, VideoFrameView frame) {
+        auto& output = mode == PreviewMode::Remote ? remote_preview_ : local_preview_;
+        if (mode == PreviewMode::Disabled || output.mode != mode || output.scheduled != output.generation ||
+            !on_preview_)
             return;
-        const auto* bgra = std::get_if<BgraVideoFrameView>(&frame);
-        // Discard a pending local readback after the local view has closed.
-        if (mode == PreviewMode::Remote &&
-            (!bgra || bgra->width > kRemotePreviewMaxWidth || bgra->height > kRemotePreviewMaxHeight))
-            return;
-        on_preview_(std::move(frame));
-    }
-
-    bool DesktopVideoSource::matches_held_source(int width, int height) {
-        std::scoped_lock lock(mutex_);
-        return frame_.held_frame && frame_.held_source_size == std::pair{width, height};
+        output.delivered = output.scheduled;
+        const auto timestamp_us = std::visit([](const auto& pixels) { return pixels.timestamp_us; }, frame);
+        if (output.pending_us && *output.pending_us <= timestamp_us)
+            output.pending_us.reset();
+        if (mode == PreviewMode::Remote) {
+            // A full-size CPU frame shared with local preview is scaled on the codec worker.
+            // On the first idle tick request a small frame instead of pinning that full frame.
+            const auto* bgra = std::get_if<BgraVideoFrameView>(&frame);
+            if (bgra && bgra->width <= kRemotePreviewMaxWidth && bgra->height <= kRemotePreviewMaxHeight)
+                latest_thumbnail_ = *bgra;
+            else
+                latest_thumbnail_.reset();
+        }
+        on_preview_(mode, std::move(frame));
     }
 
     bool DesktopVideoSource::publish_screen_frame(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -656,8 +654,22 @@ namespace driscord::media::detail {
         return false;
     }
 
+    void DesktopVideoSource::repeat_thumbnail(int64_t timestamp_us) {
+        // A publisher can attach after the desktop has stopped changing.
+        auto& output = remote_preview_;
+        if (!latest_thumbnail_ || output.pending_us || output.mode != PreviewMode::Remote ||
+            output.delivered != output.generation || !output.last_timestamp_us ||
+            std::chrono::microseconds(timestamp_us - *output.last_timestamp_us) < kCaptureIdleRepeatEvery)
+            return;
+        output.last_timestamp_us = timestamp_us;
+        output.deadline_us = timestamp_us + 1'000'000 / kRemotePreviewMaxFps;
+        latest_thumbnail_->timestamp_us = timestamp_us;
+        publish_preview(PreviewMode::Remote, *latest_thumbnail_);
+    }
+
     void DesktopVideoSource::repeat_idle_frame(int64_t timestamp_us,
                                                const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& latest_native) {
+        repeat_thumbnail(timestamp_us);
         {
             std::scoped_lock lock(mutex_);
             if ((!latest_native && !frame_.held_frame) ||
@@ -780,6 +792,7 @@ namespace driscord::media::detail {
         }
 
         stop_capture();
+        capture_kind_ = kind;
         max_fps_ = max_fps;
         capture_state_ = CaptureState::Running;
         hold_ = CaptureHold(CaptureHold::Clock::now());
@@ -833,6 +846,8 @@ namespace driscord::media::detail {
             return false;
         }
         const auto now = CaptureHold::Clock::now();
+        if (remote_preview_.mode == PreviewMode::Disabled)
+            latest_thumbnail_.reset();
         if (hidden) {
             hold_.on_hidden();
         } else if (hold_.should_probe(now)) {
@@ -888,9 +903,10 @@ namespace driscord::media::detail {
             capture_metrics_ = {};
             released = std::move(frame_.held_frame);
             frame_ = {};
-            preview_runtime_.last_timestamp_us.reset();
-            preview_runtime_.deadline_us.reset();
-            preview_runtime_.deadline_fps = 0;
+            local_preview_.reset();
+            remote_preview_.reset();
+            had_cursor_ = false;
+            latest_thumbnail_.reset();
             refresh_requested_.store(false, std::memory_order_relaxed);
         }
         {
@@ -968,22 +984,45 @@ namespace driscord::media::detail {
             return;
         }
         hold_.on_live(CaptureHold::Clock::now());
-        if (frame->updated_region().is_empty() && matches_held_source(frame->size().width(), frame->size().height())) {
-            repeat_idle_frame(webrtc::TimeMicros());
+        const int width = frame->size().width();
+        const int height = frame->size().height();
+        const int stride = frame->stride();
+        if (width > std::numeric_limits<int>::max() / 4 || stride < width * 4)
             return;
+        const auto timestamp_us = webrtc::TimeMicros();
+        // DesktopAndCursorComposer can omit damage when the cursor leaves a window.
+        bool fresh = !frame->updated_region().is_empty() || had_cursor_ != frame->may_contain_cursor();
+        had_cursor_ = frame->may_contain_cursor();
+        bool can_repeat = false;
+        if (!fresh) {
+            std::scoped_lock lock(mutex_);
+            const auto size = std::pair{width, height};
+            fresh = diagnostics_.source_size != size;
+            can_repeat = frame_.held_frame && frame_.held_source_size == size;
         }
-        (void) submit_bgra(std::span<const uint8_t>(frame->data(),
-                                                    static_cast<size_t>(frame->stride()) *
-                                                        static_cast<size_t>(frame->size().height())),
-                           frame->size().width(),
-                           frame->size().height(),
-                           frame->stride(),
-                           webrtc::TimeMicros(),
-#ifdef _WIN32
-                           Preview::Skip);
-#else
-                           Preview::Include);
+        BgraVideoFrameView view{frame->data(), stride, width, height, timestamp_us, {}};
+#if defined(WEBRTC_USE_X11)
+        // WindowCapturerX11 allocates a BasicDesktopFrame per capture. Screen and
+        // portal capturers can overwrite their shared slots while Qt still reads.
+        if (capture_kind_ == DesktopCaptureKind::Window &&
+            frame->capturer_id() == webrtc::DesktopCapturerId::kX11CapturerLinux &&
+            (local_preview_.mode != PreviewMode::Disabled || remote_preview_.mode != PreviewMode::Disabled))
+            view.keep_alive = std::move(frame);
 #endif
+        publish_preview(view, fresh);
+        if (!fresh) {
+            if (can_repeat) {
+                repeat_idle_frame(timestamp_us);
+                return;
+            }
+            repeat_thumbnail(timestamp_us);
+        }
+        (void) submit_bgra({view.data, static_cast<size_t>(stride) * height},
+                           width,
+                           height,
+                           stride,
+                           timestamp_us,
+                           Preview::Skip);
     }
 #endif
 

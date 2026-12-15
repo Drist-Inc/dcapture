@@ -79,11 +79,19 @@ namespace driscord::media {
         class DesktopVideoSource;
     }
 
+    enum class PreviewMode
+    {
+        Disabled,
+        Remote,
+        Bounded,
+        FullResolution,
+    };
+
     struct ScreenCaptureCallbacks {
         std::function<void()> on_ended;
         std::function<void(bool paused)> on_paused;
         std::function<void(std::string message)> on_error;
-        std::function<void(VideoFrameView frame)> on_preview;
+        std::function<void(PreviewMode mode, VideoFrameView frame)> on_preview;
     };
 
     class ScreenCapture final {

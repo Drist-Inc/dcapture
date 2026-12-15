@@ -24,7 +24,9 @@ namespace driscord::media::detail {
     public:
         virtual ~DmaBufConverter() = default;
         [[nodiscard]] virtual std::expected<webrtc::scoped_refptr<webrtc::VideoFrameBuffer>, std::string>
-        convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame, FrameSize target) = 0;
+        convert(const webrtc::SharedScreenCastStream::DmaBufFrame& frame,
+                FrameSize target,
+                BgraVideoFrameView* thumbnail = nullptr) = 0;
     };
 
     class PipeWireGpuCapture final : public webrtc::SharedScreenCastStream::DmaBufConsumer {
@@ -37,6 +39,10 @@ namespace driscord::media::detail {
         };
 
         using Stats = CaptureMetrics;
+        struct Thumbnail {
+            BgraVideoFrameView pixels{};
+            bool superseded = false;
+        };
 
         PipeWireGpuCapture(std::unique_ptr<DmaBufConverter> converter, FrameSize max_size, int max_fps);
         ~PipeWireGpuCapture() override = default;
@@ -44,7 +50,9 @@ namespace driscord::media::detail {
         PipeWireGpuCapture& operator=(const PipeWireGpuCapture&) = delete;
 
         bool OnDmaBufFrame(const webrtc::SharedScreenCastStream::DmaBufFrame& frame) override;
-        [[nodiscard]] Poll poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
+        [[nodiscard]] Poll poll(webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
+                                std::optional<Thumbnail>* thumbnail = nullptr);
+        void request_thumbnail(uint64_t generation, int64_t after_us);
         bool wait_until(utils::MetricsClock::time_point deadline);
         void disable();
         [[nodiscard]] bool active() const;
@@ -68,6 +76,9 @@ namespace driscord::media::detail {
         std::condition_variable ready_;
         State state_ = State::Running;
         webrtc::scoped_refptr<webrtc::VideoFrameBuffer> latest_;
+        uint64_t thumbnail_generation_ = 0;
+        int64_t thumbnail_after_us_ = 0;
+        std::optional<Thumbnail> thumbnail_;
         std::unique_ptr<Stats> stats_;
         Stats diagnostic_metrics_;
         uint64_t metrics_generation_ = 0;

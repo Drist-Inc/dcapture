@@ -11,16 +11,6 @@ namespace driscord::media::detail {
         Cpu
     };
 
-    enum class PreviewMode
-    {
-        Disabled,
-        Remote,
-        Bounded,
-        FullResolution,
-        BoundedAndRemote,
-        FullResolutionAndRemote,
-    };
-
     enum class PreviewRoute
     {
         Gpu,

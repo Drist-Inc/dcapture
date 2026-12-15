@@ -44,7 +44,7 @@ namespace driscord::media {
     public:
         struct Callbacks {
             std::function<bool()> ready;
-            std::function<void(const VideoFrameView&)> on_local_frame;
+            std::function<void(PreviewMode, const VideoFrameView&)> on_preview;
             std::function<void()> on_local_frame_removed;
             std::function<void(uint64_t, StartResult)> on_start_finished;
             std::function<void(std::vector<DesktopCaptureTarget>, std::vector<AudioCaptureTarget>)> on_targets_listed;
@@ -72,7 +72,6 @@ namespace driscord::media {
 
         [[nodiscard]] bool active() const;
         [[nodiscard]] bool paused() const;
-        [[nodiscard]] bool local_preview_enabled() const;
         [[nodiscard]] std::optional<CaptureSelection> selection() const;
         [[nodiscard]] std::optional<SharingRequest> active_request() const;
         [[nodiscard]] WindowCaptureMethod window_capture_method() const;

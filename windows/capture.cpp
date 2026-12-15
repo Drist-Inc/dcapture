@@ -1,4 +1,3 @@
-#include "media/video/screen/capture_preview.hpp"
 #include "media/video/screen/video_source.hpp"
 
 #include "media/audio/system/process_win.hpp"
@@ -229,10 +228,8 @@ namespace driscord::media::detail {
         }
     }
 
-    std::unique_ptr<webrtc::DesktopCapturer>
-    DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
-                                      WindowCaptureMethod window_method,
-                                      std::function<void(const webrtc::DesktopFrame&)> on_preview) {
+    std::unique_ptr<webrtc::DesktopCapturer> DesktopVideoSource::make_capturer(DesktopCaptureKind kind,
+                                                                               WindowCaptureMethod window_method) {
         auto options = webrtc::DesktopCaptureOptions::CreateDefault();
         options.set_prefer_cursor_embedded(false);
         if (kind == DesktopCaptureKind::Screen && dxgi_screen_trace_enabled()) {
@@ -245,10 +242,7 @@ namespace driscord::media::detail {
         auto capturer = make_raw_capturer(kind, window_method, options);
         if (!capturer)
             return nullptr;
-        capturer = std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
-        if (on_preview)
-            capturer = make_preview_capturer(std::move(capturer), std::move(on_preview));
-        return capturer;
+        return std::make_unique<webrtc::DesktopAndCursorComposer>(std::move(capturer), options);
     }
 
     void DesktopVideoSource::run_capture(DesktopCaptureKind kind,
@@ -293,15 +287,6 @@ namespace driscord::media::detail {
                 source.OnCaptureResult(result, std::move(frame));
             }
         } callback(*this, dxgi_trace);
-        const auto on_preview = [this](const webrtc::DesktopFrame& frame) {
-            if (frame.data() && frame.size().width() > 1 && frame.size().height() > 1 && frame.stride() > 0)
-                publish_preview(
-                    std::span<const uint8_t>(frame.data(), static_cast<size_t>(frame.stride()) * frame.size().height()),
-                    frame.size().width(),
-                    frame.size().height(),
-                    frame.stride(),
-                    webrtc::TimeMicros());
-        };
         const auto cpu_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
 #if defined(RTC_ENABLE_WIN_WGC)
             if (!dxgi_trace && (kind == DesktopCaptureKind::Screen ||
@@ -311,8 +296,7 @@ namespace driscord::media::detail {
             auto started = make_capturer(kind,
                                          dxgi_trace                           ? WindowCaptureMethod::Gdi
                                          : kind == DesktopCaptureKind::Screen ? WindowCaptureMethod::Wgc
-                                                                              : window_method,
-                                         on_preview);
+                                                                              : window_method);
             if (!started || !started->SelectSource(source_id)) {
                 return nullptr;
             }
@@ -345,70 +329,54 @@ namespace driscord::media::detail {
         }
         ready(true);
         webrtc::scoped_refptr<D3d11FrameBuffer> latest_native_frame;
-        std::unique_ptr<D3d11PreviewReader> preview_reader;
-        uint64_t preview_refresh_generation = preview_refresh_generation_;
-        bool preview_failed = false;
+        struct PreviewReader {
+            std::unique_ptr<D3d11PreviewReader> reader;
+            uint64_t generation = 0;
+            PreviewMode mode = PreviewMode::Disabled;
+            bool failed = false;
+        };
+        PreviewReader local, remote;
         bool gpu_preview_failed = false;
-        const auto complete_preview = [&](std::expected<std::optional<BgraVideoFrameView>, HRESULT> preview) {
+        const auto complete_preview = [&](PreviewReader& output,
+                                          std::expected<std::optional<BgraVideoFrameView>, HRESULT> preview) {
             if (!preview) {
                 LOG_WARNING() << "Screen capture: Direct3D 11 RGB preview failed; disabling the preview";
-                preview_reader.reset();
-                preview_failed = true;
+                output.reader.reset();
+                output.failed = true;
             } else if (*preview) {
-                publish_preview(std::move(**preview));
+                publish_preview(output.mode, std::move(**preview));
             }
         };
-        const auto draw_preview =
-            [&](const D3d11FrameBuffer& frame, int64_t timestamp_us, D3d11PreviewReader::Mode mode) {
-                auto drawn = preview_reader->draw(frame, timestamp_us, mode);
-                if (drawn) {
-                    if (*drawn)
-                        publish_preview(std::move(**drawn));
-                    return;
+        const auto queue_preview = [&](const D3d11FrameBuffer& frame, int64_t timestamp_us, bool fresh) {
+            for (auto* output : {&local, &remote}) {
+                const auto mode = output->mode;
+                const auto& demand = output == &local ? local_preview_ : remote_preview_;
+                if (output->failed || output->generation != demand.generation ||
+                    !preview_due(mode, timestamp_us, fresh))
+                    continue;
+
+                using Mode = D3d11PreviewReader::Mode;
+                const auto size = mode == PreviewMode::Remote    ? Mode::Remote
+                                  : mode == PreviewMode::Bounded ? Mode::Bounded
+                                                                 : Mode::FullResolution;
+                if (!output->reader)
+                    output->reader = std::make_unique<D3d11PreviewReader>(device);
+                if (mode != PreviewMode::Remote && !gpu_preview_failed &&
+                    choose_preview_route(mode, luid_value(device->luid), render_adapter_ ? render_adapter_() : 0) ==
+                        PreviewRoute::Gpu) {
+                    auto drawn = output->reader->draw(frame, timestamp_us, size);
+                    if (drawn) {
+                        if (*drawn)
+                            publish_preview(mode, std::move(**drawn));
+                        continue;
+                    }
+                    LOG_WARNING() << "Screen capture: Direct3D 11 GPU preview failed ("
+                                  << std::format("0x{:08X}", static_cast<unsigned long>(drawn.error()))
+                                  << "); reading the preview back to the CPU";
+                    gpu_preview_failed = true;
                 }
-                LOG_WARNING() << "Screen capture: Direct3D 11 GPU preview failed ("
-                              << std::format("0x{:08X}", static_cast<unsigned long>(drawn.error()))
-                              << "); reading the preview back to the CPU";
-                gpu_preview_failed = true;
-                complete_preview(preview_reader->poll(frame, timestamp_us, mode));
-            };
-        const auto queue_preview = [&](const D3d11FrameBuffer& frame, int64_t timestamp_us) {
-            if (preview_failed || !preview_due(timestamp_us))
-                return;
-            const auto mode = preview_mode_.load();
-            const auto reader_mode = [mode]() -> std::optional<D3d11PreviewReader::Mode> {
-                switch (mode) {
-                    case PreviewMode::Remote:
-                        return D3d11PreviewReader::Mode::Remote;
-                    case PreviewMode::Bounded:
-                    case PreviewMode::BoundedAndRemote:
-                        return D3d11PreviewReader::Mode::Bounded;
-                    case PreviewMode::FullResolution:
-                    case PreviewMode::FullResolutionAndRemote:
-                        return D3d11PreviewReader::Mode::FullResolution;
-                    case PreviewMode::Disabled:
-                        return std::nullopt;
-                }
-                LOG_ERROR() << "queue_preview: invalid preview mode " << static_cast<int>(mode);
-                return std::nullopt;
-            }();
-            if (!reader_mode)
-                return;
-            if (!preview_reader)
-                preview_reader = std::make_unique<D3d11PreviewReader>(device);
-            const auto route =
-                gpu_preview_failed
-                    ? PreviewRoute::Cpu
-                    : choose_preview_route(mode, luid_value(device->luid), render_adapter_ ? render_adapter_() : 0);
-            switch (route) {
-                case PreviewRoute::Gpu:
-                    draw_preview(frame, timestamp_us, *reader_mode);
-                    return;
-                case PreviewRoute::Cpu:
-                    complete_preview(preview_reader->poll(frame, timestamp_us, *reader_mode));
-                    return;
+                complete_preview(*output, output->reader->poll(frame, timestamp_us, size));
             }
-            LOG_ERROR() << "queue_preview: invalid preview route " << static_cast<int>(route);
         };
         const std::function<void()> texture_probe = [&] {
             const auto now = CaptureHold::Clock::now();
@@ -430,7 +398,7 @@ namespace driscord::media::detail {
                             if (!submit_native(frame, timestamp_us) && trace.enabled)
                                 ++trace.rejected;
                         }
-                        queue_preview(*frame, timestamp_us);
+                        queue_preview(*frame, timestamp_us, true);
                     }
                     return;
                 case WgcTextureCapture::Poll::NoFrame:
@@ -443,8 +411,7 @@ namespace driscord::media::detail {
                     hold_.on_live(now);
                     {
                         const auto timestamp_us = webrtc::TimeMicros();
-                        if (!preview_reader && !preview_failed && preview_mode_ != PreviewMode::Disabled)
-                            queue_preview(*latest_native_frame, timestamp_us);
+                        queue_preview(*latest_native_frame, timestamp_us, false);
                         repeat_idle_frame(timestamp_us, latest_native_frame);
                     }
                     return;
@@ -467,7 +434,7 @@ namespace driscord::media::detail {
                 break;
             }
 
-            trace.on_tick(textures != nullptr, static_cast<int>(preview_mode_.load()));
+            trace.on_tick(textures != nullptr, static_cast<int>(local_preview_.mode.load()));
             const auto current_hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Snapshot) : std::nullopt;
             const auto current_device = current_hardware ? current_hardware->d3d : nullptr;
             if (textures && !current_device) {
@@ -486,8 +453,8 @@ namespace driscord::media::detail {
                         textures = std::move(*started);
                         capturer.reset();
                         latest_native_frame = nullptr;
-                        preview_reader.reset();
-                        preview_failed = false;
+                        local = {};
+                        remote = {};
                         gpu_preview_failed = false;
                         LOG_INFO() << "Screen capture: hardware device recovered; Windows Graphics Capture into "
                                       "Direct3D 11 textures on "
@@ -498,19 +465,21 @@ namespace driscord::media::detail {
                 }
             }
             const bool hidden = kind == DesktopCaptureKind::Window && window_minimized_or_cloaked(window);
-            const uint64_t refresh_generation = preview_refresh_generation_;
-            if (refresh_generation != preview_refresh_generation) {
-                preview_refresh_generation = refresh_generation;
-                // A new visible sink needs one preview even when WGC has no new frame.
-                preview_reader.reset();
-                preview_failed = false;
-            }
-            if (!textures || preview_mode_ == PreviewMode::Disabled || hidden) {
-                preview_reader.reset();
-                preview_failed = false;
-            } else if (preview_reader) {
-                complete_preview(preview_reader->collect());
-            }
+            // NV12 drawing and asynchronous BGRA readback have separate staging
+            // state. Switching the format on a single reader drops pending frames.
+            const auto collect = [&](PreviewReader& output, const PreviewOutput& demand) {
+                const auto generation = demand.generation.load();
+                const auto mode = demand.mode.load();
+                if (!textures || mode == PreviewMode::Disabled || hidden) {
+                    output = {};
+                } else if (output.generation != generation || output.mode != mode) {
+                    output = {nullptr, generation, mode};
+                } else if (output.reader) {
+                    complete_preview(output, output.reader->collect());
+                }
+            };
+            collect(local, local_preview_);
+            collect(remote, remote_preview_);
             if (!textures && !capturer) {
                 LOG_WARNING() << "Screen capture: Direct3D 11 textures failed; capturing on the CPU";
                 capturer = cpu_capturer();
@@ -522,7 +491,7 @@ namespace driscord::media::detail {
             if (capturer && callback.fallback == WindowCaptureCallback::Fallback::Requested) {
                 callback.fallback = WindowCaptureCallback::Fallback::Unavailable;
                 LOG_WARNING() << "Windows Graphics Capture failed; capturing the desktop source with GDI";
-                capturer = make_capturer(kind, WindowCaptureMethod::Gdi, on_preview);
+                capturer = make_capturer(kind, WindowCaptureMethod::Gdi);
                 if (!capturer || !capturer->SelectSource(source_id)) {
                     capturer.reset();
                     OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);

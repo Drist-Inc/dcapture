@@ -71,17 +71,19 @@ namespace driscord::media {
                            },
                        .on_error = [](std::string message) { LOG_ERROR() << "Screen capture: " << message; },
                        .on_preview =
-                           [this](VideoFrameView frame) {
-                               if (!callbacks_.on_local_frame) {
+                           [this](PreviewMode mode, VideoFrameView frame) {
+                               if (!callbacks_.on_preview) {
                                    return;
                                }
                                {
                                    std::scoped_lock lock(mutex_);
-                                   if (!state_.active() || (!preview_enabled_ && !remote_preview_enabled_)) {
+                                   const bool enabled =
+                                       mode == PreviewMode::Remote ? remote_preview_enabled_ : preview_enabled_;
+                                   if (!state_.active() || !enabled) {
                                        return;
                                    }
                                }
-                               callbacks_.on_local_frame(frame);
+                               callbacks_.on_preview(mode, frame);
                            },
                    }) {
         LOG_INFO() << "Screen share event=created share_id=" << this << " capture_owner=" << &capture_;
@@ -449,11 +451,6 @@ namespace driscord::media {
         LOG_INFO() << "Screen share event=stop_complete share_id=" << this << " was_sharing=" << was_sharing
                    << " duration_ms="
                    << std::chrono::duration<double, std::milli>(utils::MetricsClock::now() - started).count();
-    }
-
-    bool ScreenSharing::local_preview_enabled() const {
-        std::scoped_lock lock(mutex_);
-        return preview_enabled_;
     }
 
     bool ScreenSharing::active() const {

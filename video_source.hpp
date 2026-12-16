@@ -227,6 +227,7 @@ namespace driscord::media::detail {
             std::pair<int, int> max_resolution{0, 0};
             webrtc::scoped_refptr<webrtc::VideoFrameBuffer> held_frame;
             std::pair<int, int> held_source_size{0, 0};
+            bool held_frame_stale = false;
             CaptureHeartbeat heartbeat;
         };
 

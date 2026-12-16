@@ -301,6 +301,10 @@ namespace driscord::media::detail {
             frame_.input_size = {fitted.width, fitted.height};
         }
         if (!adaptation) {
+            {
+                std::scoped_lock lock(mutex_);
+                frame_.held_frame_stale = true;
+            }
             record_capture_drop(CaptureDrop::Adaptation);
             return false;
         }
@@ -319,6 +323,10 @@ namespace driscord::media::detail {
                                   fitted.width,
                                   fitted.height,
                                   libyuv::kFilterBox) != 0) {
+                {
+                    std::scoped_lock lock(mutex_);
+                    frame_.held_frame_stale = true;
+                }
                 record_capture_drop(CaptureDrop::Conversion);
                 return false;
             }
@@ -337,6 +345,10 @@ namespace driscord::media::detail {
             },
             &failure);
         if (!input) {
+            {
+                std::scoped_lock lock(mutex_);
+                frame_.held_frame_stale = true;
+            }
             record_capture_drop(failure == FrameFailure::NoBuffer ? CaptureDrop::NoBuffer : CaptureDrop::Conversion);
             return false;
         }
@@ -345,7 +357,12 @@ namespace driscord::media::detail {
             frame_.held_frame = input;
             frame_.held_source_size = {width, height};
         }
-        return publish_screen_frame(input, *adaptation, timestamp_us);
+        const bool published = publish_screen_frame(input, *adaptation, timestamp_us);
+        {
+            std::scoped_lock lock(mutex_);
+            frame_.held_frame_stale = !published;
+        }
+        return published;
     }
 
     bool DesktopVideoSource::submit_native(const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame,
@@ -401,7 +418,12 @@ namespace driscord::media::detail {
             frame_.held_frame = input;
             frame_.held_source_size = {frame->width(), frame->height()};
         }
-        return publish_screen_frame(input, *adaptation, timestamp_us);
+        const bool published = publish_screen_frame(input, *adaptation, timestamp_us);
+        if (published) {
+            std::scoped_lock lock(mutex_);
+            frame_.held_frame_stale = false;
+        }
+        return published;
     }
 
     void DesktopVideoSource::set_preview_enabled(bool enabled, bool full_resolution) {
@@ -998,7 +1020,7 @@ namespace driscord::media::detail {
             std::scoped_lock lock(mutex_);
             const auto size = std::pair{width, height};
             fresh = diagnostics_.source_size != size;
-            can_repeat = frame_.held_frame && frame_.held_source_size == size;
+            can_repeat = !frame_.held_frame_stale && frame_.held_frame && frame_.held_source_size == size;
         }
         BgraVideoFrameView view{frame->data(), stride, width, height, timestamp_us, {}};
 #if defined(WEBRTC_USE_X11)

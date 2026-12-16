@@ -28,6 +28,9 @@ namespace driscord::media {
 
         [[nodiscard]] bool should_repeat(Clock::time_point now);
 
+        [[nodiscard]] std::optional<Clock::time_point> next_deadline(Clock::time_point now,
+                                                                     bool include_probe = true) const;
+
     private:
         static bool take_turn(Clock::time_point& last, Clock::time_point now);
 

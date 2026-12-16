@@ -26,6 +26,20 @@ namespace driscord::media {
 
     bool CaptureHold::should_repeat(Clock::time_point now) { return paused_ && take_turn(last_repeat_, now); }
 
+    std::optional<CaptureHold::Clock::time_point> CaptureHold::next_deadline(Clock::time_point now,
+                                                                             bool include_probe) const {
+        if (!paused_) {
+            return std::nullopt;
+        }
+        const auto repeat_at = last_repeat_ == Clock::time_point{} ? now : last_repeat_ + kRetryEvery;
+        auto next = repeat_at;
+        if (include_probe) {
+            const auto probe_at = last_probe_ == Clock::time_point{} ? now : last_probe_ + kRetryEvery;
+            next = std::min(next, probe_at);
+        }
+        return std::max(now, next);
+    }
+
     bool CaptureHold::take_turn(Clock::time_point& last, Clock::time_point now) {
         if (last != Clock::time_point{} && now - last < kRetryEvery) {
             return false;

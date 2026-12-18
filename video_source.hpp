@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -160,7 +161,11 @@ namespace driscord::media::detail {
                          WindowCaptureMethod window_method,
                          const std::function<void(bool)>& ready);
 #endif
-        static void wait_until(utils::MetricsClock::time_point deadline);
+        void wait_until(utils::MetricsClock::time_point deadline);
+        void wait_until_cv(utils::MetricsClock::time_point deadline);
+        void wake_capture() noexcept;
+        void set_wake_handler(std::function<void()> handler);
+        [[nodiscard]] bool should_wake_capture() const noexcept;
         bool capture_tick(const std::function<void()>& probe,
                           bool hidden,
                           int max_fps,
@@ -256,6 +261,14 @@ namespace driscord::media::detail {
         std::atomic<CaptureState> capture_state_{CaptureState::Stopped};
         std::atomic<int> max_fps_;
         std::atomic<bool> refresh_requested_{false};
+        std::mutex wake_mutex_;
+        std::condition_variable wake_cv_;
+        std::atomic<uint64_t> wake_generation_{0};
+        uint64_t observed_wake_generation_ = 0;
+        std::function<void()> wake_handler_;
+#if defined(_WIN32)
+        void* platform_waiter_ = nullptr;
+#endif
     };
 
 } // namespace driscord::media::detail

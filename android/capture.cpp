@@ -25,8 +25,6 @@ namespace driscord::media::detail {
         return false;
     }
 
-    void DesktopVideoSource::wait_until(utils::MetricsClock::time_point deadline) {
-        std::this_thread::sleep_until(deadline);
-    }
+    void DesktopVideoSource::wait_until(utils::MetricsClock::time_point deadline) { wait_until_cv(deadline); }
 
 } // namespace driscord::media::detail

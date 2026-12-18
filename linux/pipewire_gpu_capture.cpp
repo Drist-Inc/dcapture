@@ -148,7 +148,19 @@ namespace driscord::media::detail {
 
     bool PipeWireGpuCapture::wait_until(Clock::time_point deadline) {
         std::unique_lock lock(mutex_);
-        return ready_.wait_until(lock, deadline, [this] { return latest_ || state_ != State::Running; });
+        const bool woken = ready_.wait_until(lock, deadline, [this] {
+            return latest_ || state_ != State::Running || wake_generation_ != observed_wake_generation_;
+        });
+        observed_wake_generation_ = wake_generation_;
+        return woken && (latest_ || state_ != State::Running);
+    }
+
+    void PipeWireGpuCapture::wake() {
+        {
+            std::scoped_lock lock(mutex_);
+            ++wake_generation_;
+        }
+        ready_.notify_one();
     }
 
     void PipeWireGpuCapture::disable() {

@@ -112,6 +112,34 @@ namespace driscord::media::detail {
     void DesktopVideoSource::RequestRefreshFrame() {
         // Publish only from the capture thread, never from WebRTC's requesting thread.
         refresh_requested_.store(true, std::memory_order_relaxed);
+        wake_capture();
+    }
+
+    bool DesktopVideoSource::should_wake_capture() const noexcept {
+        if (wake_generation_.load(std::memory_order_acquire) != observed_wake_generation_)
+            return true;
+        const auto state = capture_state_.load();
+        return state != CaptureState::Running && state != CaptureState::Paused;
+    }
+
+    void DesktopVideoSource::wake_capture() noexcept {
+        {
+            std::scoped_lock lock(wake_mutex_);
+            wake_generation_.fetch_add(1, std::memory_order_acq_rel);
+            if (wake_handler_)
+                wake_handler_();
+        }
+        wake_cv_.notify_all();
+    }
+
+    void DesktopVideoSource::set_wake_handler(std::function<void()> handler) {
+        std::scoped_lock lock(wake_mutex_);
+        wake_handler_ = std::move(handler);
+    }
+
+    void DesktopVideoSource::wait_until_cv(Clock::time_point deadline) {
+        std::unique_lock lock(wake_mutex_);
+        wake_cv_.wait_until(lock, deadline, [this] { return should_wake_capture(); });
     }
 
     void DesktopVideoSource::set_diagnostic_context(std::string context) {
@@ -867,6 +895,7 @@ namespace driscord::media::detail {
         if (capture_state_ != CaptureState::Running && capture_state_ != CaptureState::Paused) {
             return false;
         }
+        observed_wake_generation_ = wake_generation_.load(std::memory_order_acquire);
         const auto now = CaptureHold::Clock::now();
         if (remote_preview_.mode == PreviewMode::Disabled)
             latest_thumbnail_.reset();
@@ -894,13 +923,20 @@ namespace driscord::media::detail {
             if (on_capture_paused_)
                 on_capture_paused_(paused);
         }
-        deadline = std::max(deadline + capture_interval(max_fps), Clock::now());
-        if (wait_for_frame && !paused) {
-            // Follow frame arrival; idle/paused capture keeps its periodic probes.
-            if (wait_for_frame(deadline))
-                deadline = Clock::now();
+        const auto wake_now = Clock::now();
+        if (paused) {
+            const auto retry_deadline = hold_.next_deadline(wake_now, !hidden);
+            wait_until(retry_deadline.value_or(wake_now + kCaptureRetryEvery));
+            deadline = Clock::now();
         } else {
-            wait_until(deadline);
+            deadline = std::max(deadline + capture_interval(max_fps), wake_now);
+            if (wait_for_frame) {
+                // Follow frame arrival; idle/paused capture keeps its periodic probes.
+                if (wait_for_frame(deadline))
+                    deadline = Clock::now();
+            } else {
+                wait_until(deadline);
+            }
         }
         return capture_state_ == CaptureState::Running || capture_state_ == CaptureState::Paused;
     }
@@ -916,6 +952,7 @@ namespace driscord::media::detail {
             }
             old = std::move(capture_thread_);
         }
+        wake_capture();
         if (old.joinable()) {
             old.join();
         }

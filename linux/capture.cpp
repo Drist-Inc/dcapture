@@ -253,7 +253,7 @@ namespace {
 namespace driscord::media::detail {
     using Clock = utils::MetricsClock;
 
-    void DesktopVideoSource::wait_until(Clock::time_point deadline) { std::this_thread::sleep_until(deadline); }
+    void DesktopVideoSource::wait_until(Clock::time_point deadline) { wait_until_cv(deadline); }
 
     bool DesktopVideoSource::portal_available() {
 #if defined(WEBRTC_USE_PIPEWIRE)
@@ -319,6 +319,10 @@ namespace driscord::media::detail {
             return device;
         };
         std::shared_ptr<PipeWireGpuCapture> gpu;
+        struct WakeGuard {
+            DesktopVideoSource& source;
+            ~WakeGuard() { source.set_wake_handler({}); }
+        } wake_guard{*this};
         int64_t gpu_adapter = 0;
         const auto request_thumbnail = [&] {
             constexpr auto tolerance_us =
@@ -340,7 +344,14 @@ namespace driscord::media::detail {
                 }
                 gpu = std::make_shared<PipeWireGpuCapture>(std::move(*converter), max_size, max_fps);
                 requested = request_thumbnail();
+                const std::weak_ptr<PipeWireGpuCapture> wake_gpu = gpu;
+                set_wake_handler([wake_gpu] {
+                    if (auto active = wake_gpu.lock())
+                        active->wake();
+                });
                 wait_for_frame = [&](auto deadline) {
+                    if (should_wake_capture())
+                        return false;
                     if (gpu->active())
                         return gpu->wait_until(deadline);
                     wait_until(deadline);
@@ -397,6 +408,8 @@ namespace driscord::media::detail {
         ready(true);
 #if defined(WEBRTC_USE_X11)
         const auto display = kind == DesktopCaptureKind::Window ? webrtc::SharedXDisplay::CreateDefault() : nullptr;
+        bool cached_hidden = false;
+        std::optional<Clock::time_point> last_hidden_check;
 #endif
 #if defined(WEBRTC_USE_PIPEWIRE)
         const auto cpu_preview =
@@ -520,7 +533,15 @@ namespace driscord::media::detail {
 #endif
             bool hidden = false;
 #if defined(WEBRTC_USE_X11)
-            hidden = kind == DesktopCaptureKind::Window && window_hidden(source_id, display);
+            if (kind == DesktopCaptureKind::Window && display) {
+                const auto check_now = Clock::now();
+                if (cached_hidden || !last_hidden_check ||
+                    check_now - *last_hidden_check >= kCaptureWindowCheckInterval) {
+                    cached_hidden = window_hidden(source_id, display);
+                    last_hidden_check = check_now;
+                }
+                hidden = cached_hidden;
+            }
 #endif
             if (!capture_tick(probe, hidden, max_fps, deadline, wait_for_frame)) {
                 break;

@@ -60,10 +60,10 @@ namespace driscord::media::detail {
 
     void DesktopVideoSource::wait_until(Clock::time_point deadline) {
         // CGDisplayStream delivers IOSurface and damage updates on the capture thread's run loop.
-        for (auto now = Clock::now(); now < deadline; now = Clock::now()) {
+        for (auto now = Clock::now(); now < deadline && !should_wake_capture(); now = Clock::now()) {
             const auto remaining = std::chrono::duration<double>(deadline - now).count();
             if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining, false) == kCFRunLoopRunFinished) {
-                std::this_thread::sleep_until(deadline);
+                wait_until_cv(deadline);
                 return;
             }
         }
@@ -91,6 +91,23 @@ namespace driscord::media::detail {
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
         request_screen_capture_access();
+        CFRunLoopRef run_loop = CFRunLoopGetCurrent();
+        if (run_loop) {
+            CFRetain(run_loop);
+        }
+        struct WakeGuard {
+            DesktopVideoSource& source;
+            CFRunLoopRef loop;
+            ~WakeGuard() {
+                source.set_wake_handler({});
+                if (loop) {
+                    CFRelease(loop);
+                }
+            }
+        } wake_guard{*this, run_loop};
+        if (run_loop) {
+            set_wake_handler([run_loop] { CFRunLoopStop(run_loop); });
+        }
         const auto webrtc_capturer = [&]() -> std::unique_ptr<webrtc::DesktopCapturer> {
             auto started = [kind, window_method] {
                 switch (kind) {
@@ -230,6 +247,8 @@ namespace driscord::media::detail {
         // ScreenCaptureKit paces samples on its dispatch queue. Wake on a fresh
         // frame while keeping the run loop for the WebRTC fallback capturer.
         const std::function<bool(Clock::time_point)> wait_for_frame = [&](auto deadline) {
+            if (should_wake_capture())
+                return false;
             if (sck)
                 return sck->wait_until(deadline);
             wait_until(deadline);

@@ -163,6 +163,65 @@ namespace {
         bool initialized_;
     };
 
+    class Win32CaptureWaiter final {
+    public:
+        Win32CaptureWaiter() {
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (!timer_) {
+                timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+            }
+            wake_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        }
+
+        ~Win32CaptureWaiter() {
+            if (wake_event_) {
+                CloseHandle(wake_event_);
+            }
+            if (timer_) {
+                CloseHandle(timer_);
+            }
+        }
+
+        Win32CaptureWaiter(const Win32CaptureWaiter&) = delete;
+        Win32CaptureWaiter& operator=(const Win32CaptureWaiter&) = delete;
+
+        [[nodiscard]] bool ready() const noexcept { return timer_ != nullptr && wake_event_ != nullptr; }
+
+        void signal() noexcept {
+            if (wake_event_) {
+                SetEvent(wake_event_);
+            }
+        }
+
+        void reset_signal() noexcept {
+            if (wake_event_) {
+                ResetEvent(wake_event_);
+            }
+        }
+
+        bool wait_until(utils::MetricsClock::time_point deadline) noexcept {
+            const auto remaining = deadline - utils::MetricsClock::now();
+            if (remaining <= utils::MetricsClock::duration::zero()) {
+                return true;
+            }
+            LARGE_INTEGER due{};
+            const auto ticks =
+                std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>>(remaining)
+                    .count();
+            due.QuadPart = -std::max<LONGLONG>(ticks, 1);
+            if (!SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                return false;
+            }
+            const HANDLE handles[2] = {wake_event_, timer_};
+            const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            return result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1;
+        }
+
+    private:
+        HANDLE timer_ = nullptr;
+        HANDLE wake_event_ = nullptr;
+    };
+
     using namespace driscord::media;
 
     std::unique_ptr<webrtc::DesktopCapturer> make_raw_capturer(DesktopCaptureKind kind,
@@ -207,24 +266,20 @@ namespace driscord::media::detail {
     }
 
     void DesktopVideoSource::wait_until(Clock::time_point deadline) {
-        // The capture thread owns one auto-reset timer for its entire lifetime.
-        thread_local const std::unique_ptr<void, decltype(&CloseHandle)> timer(
-            CreateWaitableTimerExW(nullptr,
-                                   nullptr,
-                                   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                   TIMER_MODIFY_STATE | SYNCHRONIZE),
-            &CloseHandle);
-        const auto remaining = deadline - Clock::now();
-        if (remaining <= Clock::duration::zero()) {
+        auto* waiter = static_cast<Win32CaptureWaiter*>(platform_waiter_);
+        if (!waiter || !waiter->ready()) {
+            wait_until_cv(deadline);
             return;
         }
-        LARGE_INTEGER due{};
-        due.QuadPart =
-            -std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>>(remaining).count();
-        const bool waited = timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) &&
-                            WaitForSingleObject(timer.get(), INFINITE) == WAIT_OBJECT_0;
-        if (!waited) {
-            std::this_thread::sleep_until(deadline);
+        {
+            std::scoped_lock lock(wake_mutex_);
+            if (should_wake_capture()) {
+                return;
+            }
+            waiter->reset_signal();
+        }
+        if (!waiter->wait_until(deadline)) {
+            wait_until_cv(deadline);
         }
     }
 
@@ -251,6 +306,18 @@ namespace driscord::media::detail {
                                          WindowCaptureMethod window_method,
                                          const std::function<void(bool)>& ready) {
         CaptureThreadContext context;
+        Win32CaptureWaiter waiter;
+        struct WaiterGuard {
+            DesktopVideoSource& source;
+            ~WaiterGuard() {
+                source.set_wake_handler({});
+                source.platform_waiter_ = nullptr;
+            }
+        } waiter_guard{*this};
+        if (waiter.ready()) {
+            platform_waiter_ = &waiter;
+            set_wake_handler([&waiter] { waiter.signal(); });
+        }
         CaptureTrace trace(max_fps);
         const bool dxgi_trace = kind == DesktopCaptureKind::Screen && dxgi_screen_trace_enabled();
         if (dxgi_trace)

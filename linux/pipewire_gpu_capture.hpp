@@ -54,6 +54,7 @@ namespace driscord::media::detail {
                                 std::optional<Thumbnail>* thumbnail = nullptr);
         void request_thumbnail(uint64_t generation, int64_t after_us);
         bool wait_until(utils::MetricsClock::time_point deadline);
+        void wake();
         void disable();
         [[nodiscard]] bool active() const;
         [[nodiscard]] Stats diagnostic_metrics() const;
@@ -83,6 +84,8 @@ namespace driscord::media::detail {
         Stats diagnostic_metrics_;
         uint64_t metrics_generation_ = 0;
         uint64_t latest_generation_ = 0;
+        uint64_t wake_generation_ = 0;
+        uint64_t observed_wake_generation_ = 0;
         bool warned_no_slot_ = false;
         utils::MetricsClock::time_point last_received_;
         utils::MetricsClock::time_point latest_received_;

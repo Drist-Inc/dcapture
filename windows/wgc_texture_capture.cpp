@@ -14,6 +14,7 @@
 #include <windows.graphics.directX.direct3d11.interop.h>
 #include <wrl/client.h>
 #include <wrl/event.h>
+#include <wrl/implements.h>
 #include <wrl/wrappers/corewrappers.h>
 
 #include <roapi.h>
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -35,7 +37,69 @@ namespace driscord::media::detail {
     namespace {
         constexpr auto kPixelFormat =
             ABI::Windows::Graphics::DirectX::DirectXPixelFormat::DirectXPixelFormat_B8G8R8A8UIntNormalized;
-        constexpr INT32 kPoolBuffers = 5;
+        constexpr INT32 kPoolBuffers = 8;
+
+        struct FrameSignal final {
+            FrameSignal() noexcept
+                : handle(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+            ~FrameSignal() {
+                if (handle)
+                    CloseHandle(handle);
+            }
+            FrameSignal(const FrameSignal&) = delete;
+            FrameSignal& operator=(const FrameSignal&) = delete;
+
+            void signal() const noexcept {
+                if (handle)
+                    SetEvent(handle);
+            }
+
+            void reset() const noexcept {
+                if (handle)
+                    ResetEvent(handle);
+            }
+
+            HANDLE handle = nullptr;
+        };
+
+        class AgileFrameArrivedHandler final
+            : public Microsoft::WRL::RuntimeClass<
+                  Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                  ABI::Windows::Foundation::ITypedEventHandler<WGC::Direct3D11CaptureFramePool*, IInspectable*>,
+                  IAgileObject> {
+        public:
+            explicit AgileFrameArrivedHandler(std::shared_ptr<FrameSignal> signal)
+                : signal_(std::move(signal)) {}
+
+            IFACEMETHODIMP Invoke(WGC::IDirect3D11CaptureFramePool*, IInspectable*) override {
+                signal_->signal();
+                return S_OK;
+            }
+
+        private:
+            std::shared_ptr<FrameSignal> signal_;
+        };
+
+        class AgileItemClosedHandler final
+            : public Microsoft::WRL::RuntimeClass<
+                  Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                  ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>,
+                  IAgileObject> {
+        public:
+            AgileItemClosedHandler(std::shared_ptr<std::atomic<bool>> closed, std::shared_ptr<FrameSignal> signal)
+                : closed_(std::move(closed))
+                , signal_(std::move(signal)) {}
+
+            IFACEMETHODIMP Invoke(WGC::IGraphicsCaptureItem*, IInspectable*) override {
+                closed_->store(true);
+                signal_->signal();
+                return S_OK;
+            }
+
+        private:
+            std::shared_ptr<std::atomic<bool>> closed_;
+            std::shared_ptr<FrameSignal> signal_;
+        };
 
         bool screen_trace_enabled() {
             wchar_t value[2]{};
@@ -245,6 +309,7 @@ namespace driscord::media::detail {
         start(std::shared_ptr<D3dDevice> d3d_device, DesktopCaptureKind kind, int64_t source_id, int max_fps);
         ~Impl();
         Poll poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
+        bool wait_for_frame(utils::MetricsClock::duration timeout, void* wake_handle);
         Poll take(ComPtr<WGC::IDirect3D11CaptureFrame> captured, webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
         Poll wrap(ComPtr<WGC::IDirect3D11CaptureFrame> captured,
                   ComPtr<ID3D11Texture2D> source,
@@ -260,7 +325,9 @@ namespace driscord::media::detail {
         ComPtr<WGC::IDirect3D11CaptureFramePool> frame_pool;
         ComPtr<WGC::IGraphicsCaptureSession> session;
         EventRegistrationToken closed_token{};
+        EventRegistrationToken frame_arrived_token{};
         std::shared_ptr<std::atomic<bool>> closed = std::make_shared<std::atomic<bool>>(false);
+        std::shared_ptr<FrameSignal> frame_signal;
         SizeInt32 size{};
         Route route = Route::Direct;
         SizeInt32 textures_size{};
@@ -273,10 +340,13 @@ namespace driscord::media::detail {
 
     WgcTextureCapture::Impl::~Impl() {
         trace.report(true);
+        if (frame_pool && frame_arrived_token.value)
+            frame_pool->remove_FrameArrived(frame_arrived_token);
         if (item && closed_token.value)
             item->remove_Closed(closed_token);
         close(session);
         close(frame_pool);
+        frame_signal.reset();
         if (saved_gpu_thread_priority) {
             const HRESULT restored = priority_device->SetGPUThreadPriority(*saved_gpu_thread_priority);
             LOG_INFO() << std::format("Screen trace: GPU thread priority restored={} status=0x{:08X}",
@@ -357,13 +427,18 @@ namespace driscord::media::detail {
         } else if (paced_trace) {
             LOG_WARNING() << "Screen trace: WGC paced diagnostic unavailable; MinUpdateInterval is unsupported";
         }
-        auto flag = closed;
-        auto handler = Microsoft::WRL::Callback<
-            ABI::Windows::Foundation::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>>(
-            [flag](WGC::IGraphicsCaptureItem*, IInspectable*) -> HRESULT {
-                flag->store(true);
-                return S_OK;
-            });
+        frame_signal = std::make_shared<FrameSignal>();
+        if (!frame_signal->handle)
+            return std::unexpected(describe("CreateEventW", HRESULT_FROM_WIN32(GetLastError())));
+        auto arrived_handler = Microsoft::WRL::Make<AgileFrameArrivedHandler>(frame_signal);
+        if (!arrived_handler)
+            return std::unexpected(describe("AgileFrameArrivedHandler", E_OUTOFMEMORY));
+        status = frame_pool->add_FrameArrived(arrived_handler.Get(), &frame_arrived_token);
+        if (FAILED(status))
+            return std::unexpected(describe("add_FrameArrived", status));
+        auto handler = Microsoft::WRL::Make<AgileItemClosedHandler>(closed, frame_signal);
+        if (!handler)
+            return std::unexpected(describe("AgileItemClosedHandler", E_OUTOFMEMORY));
         status = item->add_Closed(handler.Get(), &closed_token);
         if (FAILED(status))
             return std::unexpected(describe("add_Closed", status));
@@ -399,9 +474,30 @@ namespace driscord::media::detail {
         return {};
     }
 
+    bool WgcTextureCapture::Impl::wait_for_frame(utils::MetricsClock::duration timeout, void* wake_handle) {
+        if (closed->load())
+            return true;
+        if (!frame_signal || !frame_signal->handle)
+            return false;
+        DWORD wait_ms = 0;
+        if (timeout > utils::MetricsClock::duration::zero()) {
+            const auto ms = std::chrono::ceil<std::chrono::milliseconds>(timeout).count();
+            wait_ms =
+                static_cast<DWORD>(std::min<int64_t>(ms, static_cast<int64_t>(std::numeric_limits<DWORD>::max() - 1)));
+        }
+        if (wake_handle) {
+            const HANDLE handles[2] = {static_cast<HANDLE>(wake_handle), frame_signal->handle};
+            const DWORD result = WaitForMultipleObjects(2, handles, FALSE, wait_ms);
+            return result == WAIT_OBJECT_0 + 1;
+        }
+        return WaitForSingleObject(frame_signal->handle, wait_ms) == WAIT_OBJECT_0;
+    }
+
     WgcTextureCapture::Poll WgcTextureCapture::Impl::poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame) {
         if (closed->load())
             return Poll::Failed;
+        if (frame_signal)
+            frame_signal->reset();
         const HRESULT device_status = d3d->device->GetDeviceRemovedReason();
         if (FAILED(device_status)) {
             LOG_WARNING() << "WGC textures: " << describe("GetDeviceRemovedReason", device_status);
@@ -569,6 +665,10 @@ namespace driscord::media::detail {
             impl_->textures->trace_capture_pressure();
         impl_->trace.on_poll(result, elapsed);
         return result;
+    }
+
+    bool WgcTextureCapture::wait_for_frame(utils::MetricsClock::duration timeout, void* wake_handle) {
+        return impl_->wait_for_frame(timeout, wake_handle);
     }
 
 } // namespace driscord::media::detail

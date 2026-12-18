@@ -187,6 +187,8 @@ namespace {
 
         [[nodiscard]] bool ready() const noexcept { return timer_ != nullptr && wake_event_ != nullptr; }
 
+        [[nodiscard]] HANDLE wake_handle() const noexcept { return wake_event_; }
+
         void signal() noexcept {
             if (wake_event_) {
                 SetEvent(wake_event_);
@@ -408,6 +410,26 @@ namespace driscord::media::detail {
         };
         PreviewReader local, remote;
         bool gpu_preview_failed = false;
+        std::optional<Clock::time_point> gpu_retry_at;
+        std::optional<Clock::time_point> gpu_first_frame_deadline;
+        std::optional<Clock::time_point> last_gpu_frame_at;
+        int gpu_retry_attempts = 0;
+        const auto schedule_gpu_retry = [&](const char* reason) {
+            ++gpu_retry_attempts;
+            if (gpu_retry_attempts <= kWgcGpuRetryMaxAttempts) {
+                const int shift = std::min(gpu_retry_attempts - 1, 3);
+                const auto delay = std::min(kWgcGpuRetryInterval * (1 << shift), kWgcGpuRetryMaxInterval);
+                gpu_retry_at = Clock::now() + delay;
+            } else {
+                gpu_retry_at.reset();
+                LOG_WARNING() << "Screen capture: WGC GPU capture recovery exhausted after " << kWgcGpuRetryMaxAttempts
+                              << " attempts, staying on CPU (" << reason << ")";
+            }
+        };
+        if (!textures && !dxgi_trace && device &&
+            choose_capture_route(true, WgcTextureCapture::supported(), kind, window_method) == CaptureRoute::Textures) {
+            schedule_gpu_retry("initial start failed");
+        }
         const auto complete_preview = [&](PreviewReader& output,
                                           std::expected<std::optional<BgraVideoFrameView>, HRESULT> preview) {
             if (!preview) {
@@ -456,6 +478,9 @@ namespace driscord::media::detail {
                 case WgcTextureCapture::Poll::Frame:
                     if (trace.enabled)
                         ++trace.frames;
+                    gpu_first_frame_deadline.reset();
+                    gpu_retry_attempts = 0;
+                    last_gpu_frame_at = now;
                     if (frame->width() <= 1 && frame->height() <= 1) {
                         hold_.on_hidden();
                         return;
@@ -476,6 +501,15 @@ namespace driscord::media::detail {
                     if (trace.enabled)
                         ++trace.no_frame;
                     if (!latest_native_frame) {
+                        if (gpu_first_frame_deadline && now >= *gpu_first_frame_deadline) {
+                            LOG_WARNING() << "Screen capture: recovered WGC GPU capture produced no frame within "
+                                             "timeout; returning to CPU";
+                            textures.reset();
+                            gpu_first_frame_deadline.reset();
+                            last_gpu_frame_at.reset();
+                            schedule_gpu_retry("no first frame");
+                            return;
+                        }
                         hold_.on_unavailable(now);
                         return;
                     }
@@ -491,6 +525,9 @@ namespace driscord::media::detail {
                         ++trace.failed;
                     textures.reset();
                     latest_native_frame = nullptr;
+                    gpu_first_frame_deadline.reset();
+                    last_gpu_frame_at.reset();
+                    schedule_gpu_retry("poll failed");
                     return;
             }
             LOG_ERROR() << "texture_probe: no result";
@@ -533,6 +570,30 @@ namespace driscord::media::detail {
             }
             capturer->CaptureFrame();
         };
+        const std::function<bool(Clock::time_point)> wait_for_frame = [&](Clock::time_point wait_deadline) {
+            if (should_wake_capture())
+                return false;
+            if (textures && waiter.ready()) {
+                if (last_gpu_frame_at) {
+                    const auto min_interval = std::chrono::microseconds(1'000'000 / std::max(max_fps, 1)) * 3 / 4;
+                    const auto earliest = *last_gpu_frame_at + min_interval;
+                    if (Clock::now() < earliest) {
+                        wait_until(std::min(earliest, wait_deadline));
+                        if (should_wake_capture())
+                            return false;
+                    }
+                }
+                {
+                    std::scoped_lock lock(wake_mutex_);
+                    if (should_wake_capture())
+                        return false;
+                    waiter.reset_signal();
+                }
+                return textures->wait_for_frame(wait_deadline - Clock::now(), waiter.wake_handle());
+            }
+            wait_until(wait_deadline);
+            return false;
+        };
         auto deadline = Clock::now();
         do {
             // Closing to the tray can leave the window handle alive.
@@ -542,36 +603,58 @@ namespace driscord::media::detail {
             }
 
             trace.on_tick(textures != nullptr, static_cast<int>(local_preview_.mode.load()));
+            const bool hidden = kind == DesktopCaptureKind::Window && window_minimized_or_cloaked(window);
             const auto current_hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Snapshot) : std::nullopt;
             const auto current_device = current_hardware ? current_hardware->d3d : nullptr;
             if (textures && !current_device) {
                 LOG_INFO() << "Screen capture: hardware video encoding is off or lost; capturing on the CPU";
                 textures.reset();
                 latest_native_frame = nullptr;
+                gpu_retry_at.reset();
+                gpu_first_frame_deadline.reset();
+                last_gpu_frame_at.reset();
+                gpu_retry_attempts = 0;
             }
-            if (!textures && current_device && current_device != device) {
-                // Try each fresh hardware snapshot once. Existing frames and encoders
-                // retain the old device until their own work has finished.
-                device = current_device;
-                if (!dxgi_trace && choose_capture_route(true, WgcTextureCapture::supported(), kind, window_method) ==
-                                       CaptureRoute::Textures) {
-                    auto started = WgcTextureCapture::start(device, kind, source_id, max_fps);
-                    if (started) {
-                        textures = std::move(*started);
-                        capturer.reset();
-                        latest_native_frame = nullptr;
-                        local = {};
-                        remote = {};
-                        gpu_preview_failed = false;
-                        LOG_INFO() << "Screen capture: hardware device recovered; Windows Graphics Capture into "
-                                      "Direct3D 11 textures on "
-                                   << device->name;
+            if (!textures && current_device) {
+                const bool fresh_device = current_device != device;
+                const bool retry_due = !fresh_device && !hidden && gpu_retry_at && Clock::now() >= *gpu_retry_at &&
+                                       gpu_retry_attempts <= kWgcGpuRetryMaxAttempts;
+                if (fresh_device || retry_due) {
+                    if (fresh_device) {
+                        // Try each fresh hardware snapshot once. Existing frames and encoders
+                        // retain the old device until their own work has finished.
+                        device = current_device;
+                        gpu_retry_at.reset();
+                        gpu_retry_attempts = 0;
+                    }
+                    if (!dxgi_trace &&
+                        choose_capture_route(true, WgcTextureCapture::supported(), kind, window_method) ==
+                            CaptureRoute::Textures) {
+                        auto started = WgcTextureCapture::start(device, kind, source_id, max_fps);
+                        if (started) {
+                            textures = std::move(*started);
+                            capturer.reset();
+                            latest_native_frame = nullptr;
+                            local = {};
+                            remote = {};
+                            gpu_preview_failed = false;
+                            gpu_retry_at.reset();
+                            gpu_first_frame_deadline = Clock::now() + kWgcGpuFirstFrameTimeout;
+                            last_gpu_frame_at.reset();
+                            LOG_INFO() << "Screen capture: "
+                                       << (fresh_device ? "hardware device recovered; " : "WGC GPU capture recovered; ")
+                                       << "Windows Graphics Capture into Direct3D 11 textures on " << device->name;
+                        } else if (fresh_device) {
+                            LOG_WARNING()
+                                << "Screen capture: recovered GPU capture is unavailable, " << started.error();
+                        } else {
+                            schedule_gpu_retry(started.error().c_str());
+                        }
                     } else {
-                        LOG_WARNING() << "Screen capture: recovered GPU capture is unavailable, " << started.error();
+                        gpu_retry_at.reset();
                     }
                 }
             }
-            const bool hidden = kind == DesktopCaptureKind::Window && window_minimized_or_cloaked(window);
             // NV12 drawing and asynchronous BGRA readback have separate staging
             // state. Switching the format on a single reader drops pending frames.
             const auto collect = [&](PreviewReader& output, const PreviewOutput& demand) {
@@ -603,7 +686,8 @@ namespace driscord::media::detail {
                     break;
                 }
             }
-            const bool running = capture_tick(textures ? texture_probe : cpu_probe, hidden, max_fps, deadline);
+            const bool running =
+                capture_tick(textures ? texture_probe : cpu_probe, hidden, max_fps, deadline, wait_for_frame);
             trace.report(false);
             if (!running) {
                 break;

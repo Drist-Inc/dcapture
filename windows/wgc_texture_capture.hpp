@@ -2,6 +2,7 @@
 
 #include "media/video/gpu/windows/d3d11_frame_buffer.hpp"
 #include "media/video/screen/capture.hpp"
+#include "utils/metrics.hpp"
 
 #include "api/scoped_refptr.h"
 
@@ -30,6 +31,7 @@ namespace driscord::media::detail {
         WgcTextureCapture& operator=(const WgcTextureCapture&) = delete;
 
         [[nodiscard]] Poll poll(webrtc::scoped_refptr<D3d11FrameBuffer>& frame);
+        [[nodiscard]] bool wait_for_frame(utils::MetricsClock::duration timeout, void* wake_handle = nullptr);
 
     private:
         struct Impl;

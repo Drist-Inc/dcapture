@@ -417,32 +417,16 @@ namespace driscord::media::detail {
                 const auto size = preview_size(mode, frame->width(), frame->height());
                 if (size.width <= 1 || size.height <= 1)
                     return;
-                const auto scaled = frame->Scale(size.width, size.height);
-                auto types = std::array{webrtc::VideoFrameBuffer::Type::kNV12};
-                const auto mapped = scaled && scaled->type() == webrtc::VideoFrameBuffer::Type::kNative
-                                        ? scaled->GetMappedFrameBuffer(types)
-                                        : scaled;
-                if (!mapped || mapped->type() != webrtc::VideoFrameBuffer::Type::kNV12)
-                    return;
-                const auto* nv12 = mapped->GetNV12();
-                const int row_bytes = nv12->width() * 4;
-                auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * nv12->height());
-                if (libyuv::NV12ToARGBMatrix(nv12->DataY(),
-                                             nv12->StrideY(),
-                                             nv12->DataUV(),
-                                             nv12->StrideUV(),
-                                             pixels->data(),
-                                             row_bytes,
-                                             &libyuv::kYuvH709Constants,
-                                             nv12->width(),
-                                             nv12->height()) != 0)
+                const int row_bytes = size.width * 4;
+                auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
+                if (!convert_nv12_to_bgra(*frame, size, *pixels, row_bytes))
                     return;
                 publish_preview(mode,
                                 BgraVideoFrameView{
                                     .data = pixels->data(),
                                     .stride = row_bytes,
-                                    .width = nv12->width(),
-                                    .height = nv12->height(),
+                                    .width = size.width,
+                                    .height = size.height,
                                     .timestamp_us = timestamp_us,
                                     .keep_alive = pixels,
                                 });

@@ -9,6 +9,32 @@
 #include <memory>
 
 namespace driscord::media::detail {
+    bool
+    copy_or_scale_bgra(const BgraVideoFrameView& src, uint8_t* dst, int dst_stride, int dst_width, int dst_height) {
+        if (!src.data || !dst || src.width <= 0 || src.height <= 0 || dst_width <= 0 || dst_height <= 0 ||
+            src.width > std::numeric_limits<int>::max() / 4 || dst_width > std::numeric_limits<int>::max() / 4 ||
+            src.stride < src.width * 4 || dst_stride < dst_width * 4)
+            return false;
+        if (dst_width != src.width || dst_height != src.height) {
+            return libyuv::ARGBScale(src.data,
+                                     src.stride,
+                                     src.width,
+                                     src.height,
+                                     dst,
+                                     dst_stride,
+                                     dst_width,
+                                     dst_height,
+                                     libyuv::kFilterBilinear) == 0;
+        }
+        const int row_bytes = dst_width * 4;
+        for (int row = 0; row < dst_height; ++row) {
+            std::memcpy(dst + static_cast<size_t>(row) * dst_stride,
+                        src.data + static_cast<size_t>(row) * src.stride,
+                        row_bytes);
+        }
+        return true;
+    }
+
     bool preview_frame_valid(const BgraVideoFrameView& frame) {
         return frame.data && frame.keep_alive && frame.width > 0 && frame.height > 0 &&
                frame.width <= kRemotePreviewMaxWidth && frame.height <= kRemotePreviewMaxHeight &&
@@ -24,23 +50,8 @@ namespace driscord::media::detail {
             return frame;
         const int stride = size.width * 4;
         auto pixels = std::make_shared_for_overwrite<uint8_t[]>(static_cast<size_t>(stride) * size.height);
-        if (size.width != frame.width || size.height != frame.height) {
-            if (libyuv::ARGBScale(frame.data,
-                                  frame.stride,
-                                  frame.width,
-                                  frame.height,
-                                  pixels.get(),
-                                  stride,
-                                  size.width,
-                                  size.height,
-                                  libyuv::kFilterBilinear) != 0)
-                return std::nullopt;
-        } else {
-            for (int row = 0; row < size.height; ++row)
-                std::memcpy(pixels.get() + static_cast<size_t>(row) * stride,
-                            frame.data + static_cast<size_t>(row) * frame.stride,
-                            stride);
-        }
+        if (!copy_or_scale_bgra(frame, pixels.get(), stride, size.width, size.height))
+            return std::nullopt;
         return BgraVideoFrameView{.data = pixels.get(),
                                   .stride = stride,
                                   .width = size.width,

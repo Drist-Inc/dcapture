@@ -190,6 +190,8 @@ namespace driscord::media::detail {
         };
         bool preview_due(PreviewMode mode, int64_t timestamp_us, bool fresh);
         static FrameSize preview_size(PreviewMode mode, int width, int height);
+        static bool
+        convert_nv12_to_bgra(webrtc::VideoFrameBuffer& frame, FrameSize size, std::span<uint8_t> dst, int dst_stride);
         void publish_preview(const BgraVideoFrameView& frame, bool fresh = true);
         void publish_preview(PreviewMode mode, VideoFrameView frame);
 

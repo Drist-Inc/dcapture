@@ -170,21 +170,7 @@ namespace driscord::media::detail {
             auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
             const auto* native = CvPixelFrameBuffer::from(frame);
             if (!native || !transfer.read(*native, size, *pixels)) {
-                const auto view = size.width == frame.width() && size.height == frame.height()
-                                      ? webrtc::scoped_refptr<webrtc::VideoFrameBuffer>(&frame)
-                                      : frame.Scale(size.width, size.height);
-                std::array types{webrtc::VideoFrameBuffer::Type::kNV12};
-                const auto mapped = view ? view->GetMappedFrameBuffer(types) : nullptr;
-                const auto* nv12 = mapped ? mapped->GetNV12() : nullptr;
-                if (!nv12 || libyuv::NV12ToARGBMatrix(nv12->DataY(),
-                                                      nv12->StrideY(),
-                                                      nv12->DataUV(),
-                                                      nv12->StrideUV(),
-                                                      pixels->data(),
-                                                      row_bytes,
-                                                      &libyuv::kYuvH709Constants,
-                                                      size.width,
-                                                      size.height) != 0) {
+                if (!convert_nv12_to_bgra(frame, size, *pixels, row_bytes)) {
                     if (!std::exchange(readback_failed, true))
                         LOG_WARNING() << "Screen capture: cannot read the ScreenCaptureKit frame for the preview";
                     return;

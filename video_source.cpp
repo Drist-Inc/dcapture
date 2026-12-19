@@ -1,6 +1,7 @@
 #include "media/video/screen/video_source.hpp"
 #include "media/media_config.hpp"
 #include "media/video/gpu/frame_geometry.hpp"
+#include "media/video/screen/capture_preview.hpp"
 
 #include "utils/log.hpp"
 
@@ -561,24 +562,8 @@ namespace driscord::media::detail {
             return;
         const int row_bytes = size.width * 4;
         auto pixels = acquire_preview_pixels(static_cast<size_t>(row_bytes) * size.height);
-        if (size.width != width || size.height != height) {
-            if (libyuv::ARGBScale(bgra,
-                                  stride,
-                                  width,
-                                  height,
-                                  pixels->data(),
-                                  row_bytes,
-                                  size.width,
-                                  size.height,
-                                  libyuv::kFilterBilinear) != 0)
-                return;
-        } else {
-            for (int row = 0; row < height; ++row) {
-                std::memcpy(pixels->data() + static_cast<size_t>(row) * row_bytes,
-                            bgra + static_cast<size_t>(row) * stride,
-                            row_bytes);
-            }
-        }
+        if (!copy_or_scale_bgra(frame, pixels->data(), row_bytes, size.width, size.height))
+            return;
         deliver(BgraVideoFrameView{
             .data = pixels->data(),
             .stride = row_bytes,
@@ -587,6 +572,37 @@ namespace driscord::media::detail {
             .timestamp_us = timestamp_us,
             .keep_alive = pixels,
         });
+    }
+
+    bool DesktopVideoSource::convert_nv12_to_bgra(webrtc::VideoFrameBuffer& frame,
+                                                  FrameSize size,
+                                                  std::span<uint8_t> dst,
+                                                  int dst_stride) {
+        if (size.width <= 0 || size.height <= 0 || size.width > std::numeric_limits<int>::max() / 4 ||
+            dst_stride < size.width * 4 || dst.size() < static_cast<size_t>(dst_stride) * size.height)
+            return false;
+        const auto view = size.width == frame.width() && size.height == frame.height()
+                              ? webrtc::scoped_refptr<webrtc::VideoFrameBuffer>(&frame)
+                              : frame.Scale(size.width, size.height);
+        if (!view)
+            return false;
+        std::array types{webrtc::VideoFrameBuffer::Type::kNV12};
+        const auto mapped =
+            view->type() == webrtc::VideoFrameBuffer::Type::kNative ? view->GetMappedFrameBuffer(types) : view;
+        if (!mapped || mapped->type() != webrtc::VideoFrameBuffer::Type::kNV12)
+            return false;
+        const auto* nv12 = mapped->GetNV12();
+        if (!nv12 || nv12->width() != size.width || nv12->height() != size.height)
+            return false;
+        return libyuv::NV12ToARGBMatrix(nv12->DataY(),
+                                        nv12->StrideY(),
+                                        nv12->DataUV(),
+                                        nv12->StrideUV(),
+                                        dst.data(),
+                                        dst_stride,
+                                        &libyuv::kYuvH709Constants,
+                                        size.width,
+                                        size.height) == 0;
     }
 
     DesktopVideoSource::PreviewPixels DesktopVideoSource::acquire_preview_pixels(size_t size) {

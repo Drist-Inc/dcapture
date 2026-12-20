@@ -412,7 +412,7 @@ namespace driscord::media::detail {
         bool gpu_preview_failed = false;
         std::optional<Clock::time_point> gpu_retry_at;
         std::optional<Clock::time_point> gpu_first_frame_deadline;
-        std::optional<Clock::time_point> last_gpu_frame_at;
+        bool awaiting_texture = false;
         int gpu_retry_attempts = 0;
         const auto schedule_gpu_retry = [&](const char* reason) {
             ++gpu_retry_attempts;
@@ -480,7 +480,6 @@ namespace driscord::media::detail {
                         ++trace.frames;
                     gpu_first_frame_deadline.reset();
                     gpu_retry_attempts = 0;
-                    last_gpu_frame_at = now;
                     if (frame->width() <= 1 && frame->height() <= 1) {
                         hold_.on_hidden();
                         return;
@@ -498,6 +497,7 @@ namespace driscord::media::detail {
                     }
                     return;
                 case WgcTextureCapture::Poll::NoFrame:
+                    awaiting_texture = true;
                     if (trace.enabled)
                         ++trace.no_frame;
                     if (!latest_native_frame) {
@@ -506,7 +506,6 @@ namespace driscord::media::detail {
                                              "timeout; returning to CPU";
                             textures.reset();
                             gpu_first_frame_deadline.reset();
-                            last_gpu_frame_at.reset();
                             schedule_gpu_retry("no first frame");
                             return;
                         }
@@ -526,7 +525,6 @@ namespace driscord::media::detail {
                     textures.reset();
                     latest_native_frame = nullptr;
                     gpu_first_frame_deadline.reset();
-                    last_gpu_frame_at.reset();
                     schedule_gpu_retry("poll failed");
                     return;
             }
@@ -573,16 +571,8 @@ namespace driscord::media::detail {
         const std::function<bool(Clock::time_point)> wait_for_frame = [&](Clock::time_point wait_deadline) {
             if (should_wake_capture())
                 return false;
-            if (textures && waiter.ready()) {
-                if (last_gpu_frame_at) {
-                    const auto min_interval = std::chrono::microseconds(1'000'000 / std::max(max_fps, 1)) * 3 / 4;
-                    const auto earliest = *last_gpu_frame_at + min_interval;
-                    if (Clock::now() < earliest) {
-                        wait_until(std::min(earliest, wait_deadline));
-                        if (should_wake_capture())
-                            return false;
-                    }
-                }
+            // A fresh frame consumes this tick. Only an empty poll may wake before the next deadline.
+            if (awaiting_texture && textures && waiter.ready()) {
                 {
                     std::scoped_lock lock(wake_mutex_);
                     if (should_wake_capture())
@@ -602,6 +592,7 @@ namespace driscord::media::detail {
                 break;
             }
 
+            awaiting_texture = false;
             trace.on_tick(textures != nullptr, static_cast<int>(local_preview_.mode.load()));
             const bool hidden = kind == DesktopCaptureKind::Window && window_minimized_or_cloaked(window);
             const auto current_hardware = gpu_device_ ? gpu_device_(GpuDeviceRequest::Snapshot) : std::nullopt;
@@ -612,7 +603,6 @@ namespace driscord::media::detail {
                 latest_native_frame = nullptr;
                 gpu_retry_at.reset();
                 gpu_first_frame_deadline.reset();
-                last_gpu_frame_at.reset();
                 gpu_retry_attempts = 0;
             }
             if (!textures && current_device) {
@@ -640,7 +630,6 @@ namespace driscord::media::detail {
                             gpu_preview_failed = false;
                             gpu_retry_at.reset();
                             gpu_first_frame_deadline = Clock::now() + kWgcGpuFirstFrameTimeout;
-                            last_gpu_frame_at.reset();
                             LOG_INFO() << "Screen capture: "
                                        << (fresh_device ? "hardware device recovered; " : "WGC GPU capture recovered; ")
                                        << "Windows Graphics Capture into Direct3D 11 textures on " << device->name;

@@ -13,7 +13,8 @@ core arithmetic and state-machine transitions:
      and composed NoFrame + heartbeat + fresh-frame priority non-starvation;
   5. CaptureHold (independent state tuple with TimePoint::min() normalization), DemandGate
      (independent previous backend state & conditional notification), and CaptureHeartbeat
-     (non-premature safety + idle/refresh liveness).
+     (non-premature safety + idle/refresh liveness);
+  6. packed channel exchange, SIMD lane order, alpha and row-tail arithmetic.
 
 Each theorem group verifies domain satisfiability and pairs its independent specification against
 targeted SAT mutants exercising the same property and domain.
@@ -21,12 +22,16 @@ targeted SAT mutants exercising the same property and domain.
 
 from __future__ import annotations
 
+import re
 import sys
+from pathlib import Path
+
 import z3
 
 
 UNSAT_COUNT = 0
 SAT_MUTANT_COUNT = 0
+SOLVER_TIMEOUT_MS = 60_000
 
 INT32_MAX = (1 << 31) - 1
 INT64_MAX = (1 << 63) - 1
@@ -37,11 +42,11 @@ K_MAX_DIM = 16384
 def expect_unsat(name: str, formula: z3.BoolRef) -> None:
     global UNSAT_COUNT
     solver = z3.Solver()
-    solver.set("timeout", 15000)
+    solver.set("timeout", SOLVER_TIMEOUT_MS)
     solver.add(formula)
     res = solver.check()
     if res != z3.unsat:
-        print(f"FAIL [{name}]: expected UNSAT, got {res}: {solver.model() if res == z3.sat else ''}")
+        print(f"FAIL [{name}]: expected UNSAT, got {res}: {solver.model() if res == z3.sat else solver.reason_unknown()}")
         sys.exit(1)
     UNSAT_COUNT += 1
     print(f"PASS [UNSAT] {name}")
@@ -50,11 +55,11 @@ def expect_unsat(name: str, formula: z3.BoolRef) -> None:
 def expect_sat(name: str, formula: z3.BoolRef) -> None:
     global SAT_MUTANT_COUNT
     solver = z3.Solver()
-    solver.set("timeout", 15000)
+    solver.set("timeout", SOLVER_TIMEOUT_MS)
     solver.add(formula)
     res = solver.check()
     if res != z3.sat:
-        print(f"FAIL [{name}]: expected SAT (mutant must be caught), got {res}")
+        print(f"FAIL [{name}]: expected SAT (mutant must be caught), got {res}: {solver.reason_unknown()}")
         sys.exit(1)
     SAT_MUTANT_COUNT += 1
     print(f"PASS [SAT mutant caught] {name}")
@@ -346,6 +351,41 @@ def unrolled_slot_acquire(
     occ_next = z3.If(found, occ + 1, occ)
     cursor_next = z3.If(z3.And(found, z3.BoolVal(advance_cursor)), z3.URem(chosen + 1, cap), cursor)
     return found, chosen, mask_next, occ_next, cursor_next
+
+
+def prove_bgra_rows() -> None:
+    header = (Path(__file__).resolve().parents[2] / "src/core/bgra.hpp").read_text()
+    order = [int(x) for x in re.search(r"kSwapRb\[16\] = \{([^}]+)\}", header)[1].split(",")]
+    alpha = int(re.search(r"kOpaqueAlpha = (0x[0-9a-fA-F]+)u", header)[1], 16)
+    if len(order) != 16 or not all(0 <= index < 16 for index in order):
+        raise SystemExit("Invalid 16-byte BGRA shuffle mask")
+
+    # AVX2 repeats the same lookup independently in each 16-byte lane.
+    src = [z3.BitVec(f"src{i}", 8) for i in range(32)]
+    mismatch = []
+    for i in range(0, 32, 4):
+        r, g, b, a = src[i:i + 4]
+        pixel = z3.Concat(a, b, g, r)
+        diff = (pixel ^ z3.LShR(pixel, 16)) & 255
+        packed = pixel ^ diff ^ (diff << 16)
+        lane = (i // 16) * 16
+        indices = order[i % 16:i % 16 + 4]
+        shuffled = z3.Concat(*(src[lane + j] for j in reversed(indices)))
+        expected = z3.Concat(a, r, g, b)
+        opaque = z3.Concat(z3.BitVecVal(255, 8), r, g, b)
+        mismatch.extend([packed != expected, shuffled != expected, (shuffled | alpha) != opaque,
+                         (pixel | alpha) != z3.Concat(z3.BitVecVal(255, 8), b, g, r)])
+    expect_unsat("bgra_rb_exchange_and_alpha", z3.Or(mismatch))
+    expect_sat("bgra_mutant_reuse_first_lane", src[order[0]] != src[18])
+
+    pixels = z3.Int("bgra_pixels")
+    for step in (4, 8):
+        end = (pixels / step) * step
+        domain = z3.And(pixels >= 0, pixels <= K_MAX_DIM * K_MAX_DIM)
+        expect_unsat(f"bgra_{step}_pixel_tail", z3.And(domain, z3.Or(
+            end > pixels, pixels - end >= step, (end + (pixels % step)) * 4 != pixels * 4,
+            pixels * 4 >= 2**32)))
+        expect_sat(f"bgra_{step}_mutant_round_up", z3.And(domain, pixels % step != 0, end + step > pixels))
 
 
 def prove_slot_pool_invariants() -> None:
@@ -823,6 +863,7 @@ def main() -> None:
     prove_slot_pool_invariants()
     prove_capture_pacer_invariants()
     prove_hold_demand_heartbeat_invariants()
+    prove_bgra_rows()
     print(f"All dcapture Z3 formal proofs PASSED ({UNSAT_COUNT} UNSAT theorems, {SAT_MUTANT_COUNT} SAT mutants caught).")
 
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dcapture VERSION 0.1.3 LANGUAGES CXX)
+project(dcapture VERSION 0.1.4 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -25,6 +25,7 @@ if(DCAPTURE_REQUIRE_Z3 AND NOT DCAPTURE_BUILD_TESTS)
 endif()
 
 set(DCAPTURE_SOURCES
+    src/core/bgra.cpp
     src/core/log.cpp
     src/core/types.cpp
     src/core/pacing.cpp
@@ -68,6 +69,19 @@ endif()
 
 add_library(dcapture STATIC ${DCAPTURE_SOURCES})
 add_library(dcapture::dcapture ALIAS dcapture)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$"
+        AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_sources(dcapture PRIVATE src/core/bgra_avx2.cpp)
+    set_source_files_properties(src/core/bgra.cpp PROPERTIES COMPILE_DEFINITIONS DCAPTURE_HAVE_AVX2)
+    if(MSVC)
+        set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        # Keep runtime detection and the fallback portable even with a native parent build.
+        set_source_files_properties(src/core/bgra.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mno-sse3;-mno-avx")
+        set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mavx2;-mno-avx512f")
+    endif()
+endif()
 
 target_compile_features(dcapture PUBLIC cxx_std_23)
 set_target_properties(dcapture PROPERTIES CXX_EXTENSIONS OFF)
@@ -297,6 +311,7 @@ if(DCAPTURE_BUILD_TESTS)
     enable_testing()
 
     set(DCAPTURE_TESTS
+        test_bgra
         test_pacing
         test_capture_loop
     )
@@ -316,6 +331,12 @@ if(DCAPTURE_BUILD_TESTS)
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
     endforeach()
 
+    target_include_directories(test_bgra PRIVATE src)
+    add_executable(bench_bgra EXCLUDE_FROM_ALL tests/bench_bgra.cpp)
+    target_include_directories(bench_bgra PRIVATE src)
+    target_link_libraries(bench_bgra PRIVATE dcapture::dcapture)
+    dcapture_apply_flags(bench_bgra FALSE)
+
     if(DCAPTURE_ENABLE_SANITIZERS AND TARGET test_linux_backend)
         set_tests_properties(test_linux_backend PROPERTIES
             ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp"
@@ -324,6 +345,12 @@ if(DCAPTURE_BUILD_TESTS)
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_FOUND)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_OBJDUMP AND CMAKE_BUILD_TYPE STREQUAL "Release"
+                AND NOT DCAPTURE_ENABLE_SANITIZERS AND NOT DCAPTURE_ENABLE_TSAN
+                AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")
+            add_test(NAME bgra_isa COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_bgra_isa.py" "${CMAKE_OBJDUMP}" "$<TARGET_FILE:dcapture>")
+        endif()
         execute_process(
             COMMAND "${Python3_EXECUTABLE}" -c "import z3"
             RESULT_VARIABLE DCAPTURE_Z3_STATUS
@@ -334,7 +361,7 @@ if(DCAPTURE_BUILD_TESTS)
                 NAME z3_formal_verification
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/formal/verify_dcapture_z3.py"
             )
-            set_tests_properties(z3_formal_verification PROPERTIES TIMEOUT 60)
+            set_tests_properties(z3_formal_verification PROPERTIES TIMEOUT 180)
         elseif(DCAPTURE_REQUIRE_Z3)
             message(FATAL_ERROR "DCAPTURE_REQUIRE_Z3=ON but Python z3 module is not available")
         endif()

@@ -1,5 +1,6 @@
 #include "pipewire_backend.hpp"
 
+#include "core/bgra.hpp"
 #include "explicit_sync.hpp"
 #include "portal_dbus.hpp"
 
@@ -75,7 +76,6 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
-#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -373,30 +373,6 @@ namespace dcapture::linux_detail {
             std::mutex mutex_;
             std::vector<std::shared_ptr<std::vector<uint8_t>>> slots_;
         };
-
-        void convert_row_to_bgra(const uint8_t* src,
-                                 uint8_t* dst,
-                                 int width,
-                                 bool swap_rb,
-                                 bool force_opaque) noexcept {
-            if (!swap_rb && !force_opaque) {
-                std::memcpy(dst, src, static_cast<size_t>(width) * 4u);
-                return;
-            }
-            for (int x = 0; x < width; ++x) {
-                const size_t off = static_cast<size_t>(x) * 4u;
-                if (swap_rb) {
-                    dst[off + 0] = src[off + 2];
-                    dst[off + 1] = src[off + 1];
-                    dst[off + 2] = src[off + 0];
-                } else {
-                    dst[off + 0] = src[off + 0];
-                    dst[off + 1] = src[off + 1];
-                    dst[off + 2] = src[off + 2];
-                }
-                dst[off + 3] = force_opaque ? 0xFFu : src[off + 3];
-            }
-        }
 
         [[nodiscard]] bool pod_builder_overflowed(const spa_pod_builder* builder) noexcept {
             return !builder || builder->state.offset > builder->size;
@@ -1575,15 +1551,14 @@ namespace dcapture::linux_detail {
                 }
 
                 auto dst_buf = cpu_pool_.acquire(static_cast<size_t>(dst_total_u64));
-                const bool swap_rb = is_rgb_order_spa_format(video_info_.format);
-                const bool opaque = is_opaque_spa_format(video_info_.format);
+                const auto convert = detail::bgra_row(is_rgb_order_spa_format(video_info_.format),
+                                                      is_opaque_spa_format(video_info_.format));
 
                 for (int y = 0; y < content.height; ++y) {
-                    const uint8_t* src_row = base_ptr + chunk_offset +
-                                             static_cast<size_t>(content.y + y) * stride +
+                    const uint8_t* src_row = base_ptr + chunk_offset + static_cast<size_t>(content.y + y) * stride +
                                              static_cast<size_t>(content.x) * 4u;
                     uint8_t* dst_row = dst_buf->data() + static_cast<size_t>(y) * static_cast<size_t>(dst_stride_u64);
-                    convert_row_to_bgra(src_row, dst_row, content.width, swap_rb, opaque);
+                    convert(src_row, dst_row, static_cast<size_t>(content.width));
                 }
 
                 CapturedFrame frame{};

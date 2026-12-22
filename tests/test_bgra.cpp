@@ -1,0 +1,114 @@
+#include "core/bgra.hpp"
+#include "test_check.hpp"
+
+#include <algorithm>
+#include <array>
+#include <barrier>
+#include <span>
+#include <thread>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+    using namespace dcapture::detail;
+
+    void cold_start() {
+        std::array<BgraRow, 4> selected{};
+        std::barrier start(4);
+        std::array<std::thread, 4> workers;
+        for (size_t i = 0; i < workers.size(); ++i) {
+            workers[i] = std::thread([&, i] {
+                start.arrive_and_wait();
+                selected[i] = bgra_row(true, true);
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (const auto row : selected) DCAPTURE_CHECK(row == bgra_row(true, true));
+        const bool dispatched = selected[0] != baseline_bgra_row(true, true);
+#if defined(__linux__) && defined(__x86_64__)
+        DCAPTURE_CHECK(dispatched == static_cast<bool>(__builtin_cpu_supports("avx2")));
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        DCAPTURE_CHECK(!dispatched);
+        std::cout << "BGRA runtime: NEON\n";
+#else
+        std::cout << "BGRA runtime: " << (dispatched ? "AVX2" : "baseline") << '\n';
+#endif
+    }
+
+    void check_row(std::span<const uint8_t> src, std::span<uint8_t> storage, size_t offset, size_t pixels) {
+        for (bool swap : {false, true}) {
+            for (bool opaque : {false, true}) {
+                for (auto convert : {baseline_bgra_row(swap, opaque), bgra_row(swap, opaque)}) {
+                    std::ranges::fill(storage, 0xa5);
+                    auto* dst = storage.data() + offset;
+                    convert(src.data(), dst, pixels);
+                    for (size_t i = 0; i < pixels * 4; i += 4) {
+                        DCAPTURE_CHECK(dst[i] == src[i + (swap ? 2 : 0)]);
+                        DCAPTURE_CHECK(dst[i + 1] == src[i + 1]);
+                        DCAPTURE_CHECK(dst[i + 2] == src[i + (swap ? 0 : 2)]);
+                        DCAPTURE_CHECK(dst[i + 3] == (opaque ? 255 : src[i + 3]));
+                    }
+                    const auto untouched = [](uint8_t b) { return b == 0xa5; };
+                    DCAPTURE_CHECK(std::ranges::all_of(storage.first(offset), untouched));
+                    DCAPTURE_CHECK(std::ranges::all_of(storage.subspan(offset + pixels * 4), untouched));
+                }
+            }
+        }
+    }
+
+    void fill_pixels(std::span<uint8_t> data) {
+        uint32_t state = 0x12345678;
+        for (auto& byte : data) {
+            state = state * 1664525u + 1013904223u;
+            byte = static_cast<uint8_t>(state >> 24);
+        }
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    void guarded_rows() {
+        const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        DCAPTURE_CHECK(page >= 1024 && page <= 1024 * 1024);
+        auto* base = static_cast<uint8_t*>(mmap(nullptr, page * 5, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        DCAPTURE_CHECK(base != MAP_FAILED);
+        std::span<uint8_t> input(base + page, page);
+        std::span<uint8_t> output(base + page * 3, page);
+        DCAPTURE_CHECK(mprotect(input.data(), page, PROT_READ | PROT_WRITE) == 0);
+        DCAPTURE_CHECK(mprotect(output.data(), page, PROT_READ | PROT_WRITE) == 0);
+        fill_pixels(input);
+        DCAPTURE_CHECK(mprotect(input.data(), page, PROT_READ) == 0);
+        for (size_t width = 1; width <= 65; ++width) {
+            const size_t end = page - width * 4;
+            for (size_t src : {size_t{0}, end})
+                for (size_t dst : {size_t{0}, end}) check_row(input.subspan(src, width * 4), output, dst, width);
+        }
+        DCAPTURE_CHECK(munmap(base, page * 5) == 0);
+    }
+#endif
+} // namespace
+
+int main() {
+    cold_start();
+    std::vector<uint8_t> input(4 * 16384 + 32);
+    fill_pixels(input);
+    const auto original = input;
+    std::vector<uint8_t> output(input.size());
+    const auto check = [&](size_t width) {
+        for (size_t offset = 0; offset < 32; ++offset) {
+            check_row(std::span(input).subspan(offset, width * 4),
+                      std::span(output).first(width * 4 + 32),
+                      31 - offset,
+                      width);
+        }
+    };
+    for (size_t width = 0; width <= 129; ++width) check(width);
+    for (size_t width : {1919, 1920, 3840, 16384}) check(width);
+    DCAPTURE_CHECK(input == original);
+#if defined(__unix__) || defined(__APPLE__)
+    guarded_rows();
+#endif
+}

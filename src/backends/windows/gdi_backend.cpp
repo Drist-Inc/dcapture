@@ -2,6 +2,7 @@
 
 #include "backends/windows/lock_probe.hpp"
 #include "backends/windows/subwindow_compose.hpp"
+#include "core/bgra.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -79,17 +80,6 @@ void draw_cursor_into_dc(HDC target_dc, const RECT &origin_rect) noexcept {
   // actual dimensions.
   DrawIconEx(target_dc, draw_x, draw_y, ci.hCursor, 0, 0, 0, nullptr,
              DI_NORMAL);
-}
-
-void fill_opaque_alpha(uint8_t *bgra, int width, int height,
-                       int stride) noexcept {
-  const size_t row_stride = static_cast<size_t>(stride);
-  for (int y = 0; y < height; ++y) {
-    uint8_t *row = bgra + static_cast<size_t>(y) * row_stride;
-    for (int x = 0; x < width; ++x) {
-      row[static_cast<size_t>(x) * 4u + 3u] = 0xFFu;
-    }
-  }
 }
 
 } // namespace
@@ -361,8 +351,9 @@ PollResult GdiBackend::Impl::poll_screen() {
   GdiFlush();
 
   auto buffer = std::make_shared<std::vector<uint8_t>>(*total_bytes);
-  std::memcpy(buffer->data(), dib_bits, *total_bytes);
-  fill_opaque_alpha(buffer->data(), width, height, stride);
+  const auto convert_bgrx = dcapture::detail::bgra_row(false, true);
+  convert_bgrx(static_cast<const uint8_t *>(dib_bits), buffer->data(),
+               *total_bytes / 4u);
 
   return finalize_bgra(std::move(buffer), width, height);
 }
@@ -468,15 +459,14 @@ PollResult GdiBackend::Impl::poll_window() {
   uint8_t *dst_base = buffer->data();
   const size_t dst_stride = static_cast<size_t>(out_stride);
   const size_t src_x_bytes = static_cast<size_t>(src_x0) * 4u;
+  const auto convert_bgrx = dcapture::detail::bgra_row(false, true);
 
   for (int y = 0; y < out_h; ++y) {
     const uint8_t *src_row =
         src_base + static_cast<size_t>(src_y0 + y) * full_stride + src_x_bytes;
     uint8_t *dst_row = dst_base + static_cast<size_t>(y) * dst_stride;
-    std::memcpy(dst_row, src_row, dst_stride);
+    convert_bgrx(src_row, dst_row, static_cast<size_t>(out_w));
   }
-
-  fill_opaque_alpha(dst_base, out_w, out_h, out_stride);
 
   return finalize_bgra(std::move(buffer), out_w, out_h);
 }

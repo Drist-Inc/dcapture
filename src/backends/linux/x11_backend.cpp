@@ -1,5 +1,7 @@
 #include "x11_backend.hpp"
 
+#include "core/bgra.hpp"
+
 #ifndef DCAPTURE_HAVE_X11_HEADERS
 #if __has_include(<X11/Xlib.h>) && __has_include(<X11/Xatom.h>) && __has_include(<X11/Xutil.h>)
 #define DCAPTURE_HAVE_X11_HEADERS 1
@@ -550,17 +552,12 @@ namespace dcapture::linux_detail {
             out_stride = static_cast<int>(dst_stride_u64);
 
             if (fast_bgrx) {
+                const auto convert_bgrx = detail::bgra_row(false, true);
                 for (int y = 0; y < image->height; ++y) {
                     const auto* src = reinterpret_cast<const uint8_t*>(image->data) +
                                       static_cast<size_t>(y) * static_cast<size_t>(image->bytes_per_line);
                     uint8_t* dst = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_stride_u64);
-                    for (int x = 0; x < image->width; ++x) {
-                        const size_t off = static_cast<size_t>(x) * 4u;
-                        dst[off + 0] = src[off + 0];
-                        dst[off + 1] = src[off + 1];
-                        dst[off + 2] = src[off + 2];
-                        dst[off + 3] = 0xFFu;
-                    }
+                    convert_bgrx(src, dst, static_cast<size_t>(image->width));
                 }
                 return true;
             }

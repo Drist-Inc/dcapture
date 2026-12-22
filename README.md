@@ -8,6 +8,7 @@ Standalone, cross-platform C++23 library for low-latency desktop screen and wind
   - **Linux**: XDG Desktop Portal + PipeWire DMA-BUF capture with explicit sync (`sync_file`), DRM modifier negotiation, and X11 (`XShm`/`XFixes`/`XRandR`) fallback, all loaded at runtime via `dlopen`.
   - **Windows**: Windows Graphics Capture (WGC), DXGI Desktop Duplication, and GDI fallback, with hybrid GPU copy support, subwindow composition, secure-desktop/lock probing, and high-resolution waitable timers.
   - **macOS**: ScreenCaptureKit (`CMSampleBuffer` / `CVPixelBuffer` zero-copy NV12/BGRA) with optional macOS 14+ `SCContentSharingPicker` support.
+- **CPU pixel conversion**: PipeWire, X11 and Windows GDI select a BGRA row kernel once per frame. BGRA copies use `memcpy`. BGRx/RGBx set alpha to 255 and RGBA preserves alpha. x86-64 checks CPU and OS support before using AVX2, little-endian AArch64 uses NEON, and other targets retain a portable path.
 - **Deterministic core engine (`dcapture::CaptureSession`)**
   - **Deadline-grid pacer (`CapturePacer`)**: exact integer interval scheduling (1 to 240 fps) that avoids cumulative re-anchoring drift under jitter and bounds catch-up after pauses (zero burst storms). Separate poll and publication pacers prevent `NoFrame` polls from starving late fresh frames.
   - **Demand gate (`DemandGate`)**: suppresses capture work when no consumer is active, temporarily activating demand-aware backends for one-shot refresh wakeups.
@@ -53,6 +54,17 @@ target_link_libraries(my_app PRIVATE dcapture::dcapture)
 | `DCAPTURE_ENABLE_TSAN` | `OFF` | Build with ThreadSanitizer (mutually exclusive with ASan/UBSan) |
 | `DCAPTURE_REQUIRE_Z3` | `OFF` | Fail configure if `python3` + `z3` are unavailable (requires `DCAPTURE_BUILD_TESTS=ON`) |
 | `DCAPTURE_ENABLE_PLATFORM_BACKENDS` | `ON` | Build native Linux/Windows/macOS backends (`OFF` builds standalone core only) |
+
+## BGRA validation
+
+`test_bgra` compares the selected and baseline kernels with a byte-wise reference for all four pixel orders, unaligned rows and vector tails. It checks concurrent first use and, on Unix, read-only inputs and guard pages. Linux Release builds with Python and objdump also check the emitted instructions. Z3 covers the shuffle mask, packed channel exchange and tail bounds.
+
+```sh
+cmake --build build --target bench_bgra
+./build/bench_bgra --assert-speedup
+```
+
+The benchmark reports the median of seven interleaved RGBx runs for a hot row and a 1080p frame. The optional 1.10x threshold applies only to the AVX2 hot row versus the x86-64 baseline. Full frames also depend on memory bandwidth.
 
 ## Quick Example
 

@@ -257,7 +257,6 @@ namespace {
         std::vector<bool> pause_events;
         std::vector<std::string> tokens;
         std::vector<uint64_t> sequences;
-        std::vector<bool> repeated_flags;
         std::vector<int64_t> arrival_timestamps;
         std::vector<int> frame_widths;
 
@@ -287,7 +286,6 @@ namespace {
                     {
                         std::scoped_lock lock(sync.mutex);
                         sync.sequences.push_back(frame.sequence);
-                        sync.repeated_flags.push_back(frame.timing.repeated);
                         sync.arrival_timestamps.push_back(frame.timing.arrival_ts_us);
                         sync.frame_widths.push_back(frame.dimensions().width);
                     }
@@ -589,17 +587,30 @@ namespace {
         {
             auto clock = std::make_shared<FakeClock>(TimePoint{} + 20s);
             auto waiter = std::make_unique<FakeWaiter>(clock);
+            const auto captured = clock->now_us() - 500;
 
-            auto backend = std::make_unique<ScriptedBackend>([](int idx) -> PollResult {
+            auto backend = std::make_unique<ScriptedBackend>([captured](int idx) -> PollResult {
                 if (idx == 0)
-                    return make_poll_result(PollStatus::Frame, make_test_frame(1920, 1080, false));
+                    return make_poll_result(PollStatus::Frame, make_test_frame(1920, 1080, false, captured));
                 if (idx <= 100)
                     return make_poll_result(PollStatus::NoFrame);
                 return make_poll_result(PollStatus::Ended);
             });
 
             EventSync sync;
-            CaptureSession session(make_callbacks(sync), std::move(backend), std::move(waiter), clock);
+            uint64_t delivered = 0;
+            int64_t last_arrival = 0;
+            auto cb = make_callbacks(sync);
+            cb.on_frame = [&](const CapturedFrame& frame) {
+                ++delivered;
+                DCAPTURE_CHECK(frame.sequence == delivered);
+                DCAPTURE_CHECK(frame.timing.repeated == (delivered > 1));
+                DCAPTURE_CHECK(frame.timing.arrival_ts_us == clock->now_us());
+                DCAPTURE_CHECK(frame.timing.arrival_ts_us > last_arrival);
+                last_arrival = frame.timing.arrival_ts_us;
+                DCAPTURE_CHECK(frame.timing.capture_ts_us == (delivered == 1 ? captured : last_arrival));
+            };
+            CaptureSession session(std::move(cb), std::move(backend), std::move(waiter), clock);
 
             CaptureConfig cfg;
             cfg.max_fps = 50;
@@ -614,11 +625,8 @@ namespace {
             DCAPTURE_CHECK(m.frames_fresh == 1);
             DCAPTURE_CHECK(m.frames_repeated >= 3);
             DCAPTURE_CHECK(m.pause_transitions == 0);
-            DCAPTURE_CHECK(!sync.repeated_flags.empty() && sync.repeated_flags.front() == false);
-            for (size_t i = 1; i < sync.repeated_flags.size(); ++i) {
-                DCAPTURE_CHECK(sync.repeated_flags[i] == true);
-                DCAPTURE_CHECK(sync.arrival_timestamps[i] >= sync.arrival_timestamps[i - 1]);
-            }
+            DCAPTURE_CHECK(delivered == m.frames_fresh + m.frames_repeated);
+            DCAPTURE_CHECK(m.frame_age.count == 1 && m.frame_age.sum_us == 500);
         }
 
         // 6b: Regression M2: 1fps capture with 10ms idle_repeat_every must NOT exceed 1fps.
@@ -670,33 +678,30 @@ namespace {
             std::atomic<int> release_calls{0};
 
             auto backend = std::make_unique<ScriptedBackend>([&](int idx) -> PollResult {
-                if (idx == 0) {
+                // Switching to an early-release surface must also discard the previous held frame.
+                if (idx == 0)
+                    return make_poll_result(PollStatus::Frame, make_test_frame(640, 360, false));
+                if (idx == 1) {
                     CapturedFrame frame = make_test_frame(1920, 1080, true);
-                    frame.on_gpu_consumed = [&](int) { release_calls.fetch_add(1, std::memory_order_acq_rel); };
+                    frame.on_gpu_consumed = [&release_calls, lease = std::make_shared<int>()](int) {
+                        // Delivery must not duplicate the backend's release callback.
+                        DCAPTURE_CHECK(lease.use_count() == 1);
+                        release_calls.fetch_add(1, std::memory_order_acq_rel);
+                    };
                     return make_poll_result(PollStatus::Frame, std::move(frame));
                 }
-                if (idx <= 25)
+                if (idx <= 26)
                     return make_poll_result(PollStatus::NoFrame);
                 return make_poll_result(PollStatus::Ended);
             });
 
-            std::mutex m_cb;
-            std::condition_variable cv_cb;
-            bool ended = false;
+            EventSync sync;
             int total_frames = 0;
-
-            CaptureCallbacks cb{};
+            auto cb = make_callbacks(sync);
             cb.on_frame = [&](const CapturedFrame& frame) {
                 ++total_frames;
                 if (frame.on_gpu_consumed)
                     frame.on_gpu_consumed(-1);
-            };
-            cb.on_ended = [&] {
-                {
-                    std::scoped_lock lock(m_cb);
-                    ended = true;
-                }
-                cv_cb.notify_all();
             };
 
             CaptureSession session(std::move(cb), std::move(backend), std::move(waiter), clock);
@@ -707,18 +712,14 @@ namespace {
             cfg.idle_repeat_every = 100ms;
             DCAPTURE_CHECK(session.start(cfg).has_value());
 
-            {
-                std::unique_lock lock(m_cb);
-                DCAPTURE_CHECK(cv_cb.wait_for(lock, kWatchdogTimeout, [&] { return ended; }));
-            }
+            sync.wait_ended();
             session.stop();
 
-            DCAPTURE_CHECK(total_frames == 1);
+            DCAPTURE_CHECK(total_frames == 2);
             DCAPTURE_CHECK(release_calls.load(std::memory_order_acquire) == 1);
             DCAPTURE_CHECK(session.metrics().frames_repeated == 0);
-            // P2-H3: 25 NoFrame ticks at 10fps MUST advance simulated clock by >= 2.4s (zero spin!).
-            DCAPTURE_CHECK(clock->now() - t0 >= 2400ms);
-            DCAPTURE_CHECK(waiter_ptr->wait_count() >= 25);
+            DCAPTURE_CHECK(clock->now() - t0 >= 2500ms);
+            DCAPTURE_CHECK(waiter_ptr->wait_count() >= 26);
         }
 
         // 6d: Regression P2-H4: 1fps + 1s heartbeat must NOT starve fresh frames arriving 1ms after NoFrame!

@@ -312,7 +312,7 @@ namespace dcapture {
                                 callbacks_.on_paused(now_paused);
                         };
 
-                        const auto deliver_frame = [&](CapturedFrame frame, bool repeated, TimePoint now) {
+                        const auto deliver_frame = [&](CapturedFrame& frame, bool repeated, TimePoint now) {
                             if (is_cancelled())
                                 return;
                             const int64_t now_us = clock->now_us();

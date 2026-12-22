@@ -408,27 +408,22 @@ PollResult GdiBackend::Impl::poll_window() {
   const size_t full_stride = static_cast<size_t>(full_stride_int);
   std::memset(dib_bits, 0, full_stride * static_cast<size_t>(win_h));
 
-  bool captured_from_screen = false;
   BOOL captured = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
   if (!captured) {
     captured = PrintWindow(hwnd, mem_dc, 0);
   }
   if (!captured) {
-    captured_from_screen = true;
-    captured = BitBlt(mem_dc, 0, 0, win_w, win_h, screen_dc.dc, win_rect.left,
-                      win_rect.top, SRCCOPY | CAPTUREBLT);
-  }
-  if (!captured) {
-    return PollResult{PollStatus::NoFrame, std::nullopt,
-                      "PrintWindow and BitBlt failed", false};
+    // Never fall back to BitBlt from GetDC(nullptr) for isolated window capture:
+    // screen-DC blits would expose overlapping windows from other applications.
+    return PollResult{PollStatus::NoFrame, std::nullopt, "PrintWindow failed",
+                      false};
   }
 
   GdiFlush();
 
   // Composite owned/popup windows before drawing the cursor so the cursor stays
-  // on top of popups. Skip manual popup composition when screen BitBlt with
-  // CAPTUREBLT was used, as it already includes overlaid layered windows.
-  if (config.windows.enable_subwindow_compose && !captured_from_screen) {
+  // on top of popups.
+  if (config.windows.enable_subwindow_compose) {
     compose_subwindows_bgra(hwnd, win_rect, static_cast<uint8_t *>(dib_bits),
                             win_w, win_h, full_stride_int);
   }

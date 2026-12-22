@@ -61,6 +61,12 @@ namespace dcapture {
             return false;
         }
         virtual void wake() noexcept {}
+        // Nonblocking cancellation hint safe to call before or concurrently with start()
+        // (for example, to abort an interactive Portal or system picker promptly).
+        virtual void cancel_start() noexcept {}
+        // Request an in-session switch from GPU output to CPU/SHM without restarting the OS session.
+        // Returns true if the backend scheduled the transition.
+        virtual bool request_cpu_fallback() noexcept { return false; }
         // Optional notification when DemandGate transitions between active and idle.
         virtual void set_active_demand(bool active) noexcept { (void) active; }
         // Optional query for window hidden/minimized/cloaked state.

@@ -392,24 +392,19 @@ bool compose_subwindows_bgra(HWND target_window, const RECT &target_rect,
     const size_t src_stride = static_cast<size_t>(win_w) * 4u;
     std::memset(dib_bits, 0, src_stride * static_cast<size_t>(win_h));
 
-    bool used_print_window = true;
     BOOL captured = PrintWindow(sub.hwnd, mem_dc.dc, PW_RENDERFULLCONTENT);
     if (!captured) {
       captured = PrintWindow(sub.hwnd, mem_dc.dc, 0);
     }
     if (!captured) {
-      used_print_window = false;
-      captured = BitBlt(mem_dc.dc, 0, 0, win_w, win_h, screen_dc.dc,
-                        win_rect.left, win_rect.top, SRCCOPY | CAPTUREBLT);
-    }
-    if (!captured) {
+      // Never fall back to desktop BitBlt for subwindows, which could capture
+      // overlapping content from unrelated applications.
       continue;
     }
 
     GdiFlush();
 
-    const LayeredInfo layered =
-        used_print_window ? query_layered_info(sub.hwnd) : LayeredInfo{};
+    const LayeredInfo layered = query_layered_info(sub.hwnd);
     if (layered.has_alpha && layered.alpha == 0) {
       continue;
     }

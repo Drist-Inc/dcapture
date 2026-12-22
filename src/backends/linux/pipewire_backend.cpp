@@ -603,9 +603,14 @@ namespace dcapture::linux_detail {
             }
 
             [[nodiscard]] std::expected<void, std::string> start(const CaptureConfig& config) override {
-                stop();
+                if (start_cancelled_.load(std::memory_order_acquire))
+                    return std::unexpected("PipeWire capture startup cancelled");
 
                 std::scoped_lock lifecycle(lifecycle_mutex_);
+                teardown_locked();
+
+                if (start_cancelled_.load(std::memory_order_acquire))
+                    return std::unexpected("PipeWire capture startup cancelled");
 
                 const PipeWireLib* pw = pipewire_lib();
                 if (!pw)
@@ -614,6 +619,12 @@ namespace dcapture::linux_detail {
 
                 config_ = config;
                 stopping_.store(false, std::memory_order_release);
+                // Re-check start_cancelled_ after clearing stopping_ so a concurrent cancel_start()
+                // is never lost before entering the Portal picker.
+                if (start_cancelled_.load(std::memory_order_acquire)) {
+                    stopping_.store(true, std::memory_order_release);
+                    return std::unexpected("PipeWire capture startup cancelled");
+                }
                 dmabuf_disabled_.store(!config.allow_gpu_output || !config.linux_opts.prefer_dmabuf,
                                        std::memory_order_release);
                 fallback_pending_.store(false, std::memory_order_release);
@@ -812,6 +823,19 @@ namespace dcapture::linux_detail {
                     ++wake_count_;
                 }
                 frame_cv_.notify_one();
+            }
+
+            void cancel_start() noexcept override {
+                start_cancelled_.store(true, std::memory_order_release);
+                stopping_.store(true, std::memory_order_release);
+                frame_cv_.notify_all();
+            }
+
+            bool request_cpu_fallback() noexcept override {
+                if (stopping_.load(std::memory_order_acquire) || !runtime_)
+                    return false;
+                schedule_shm_fallback(false);
+                return true;
             }
 
             void set_active_demand(bool active) noexcept override {
@@ -1630,6 +1654,7 @@ namespace dcapture::linux_detail {
             TimePoint fallback_deadline_{};
             uint64_t wake_count_ = 0;
 
+            std::atomic<bool> start_cancelled_{false};
             std::atomic<bool> stopping_{false};
             std::atomic<bool> dmabuf_disabled_{false};
             std::atomic<bool> fallback_pending_{false};

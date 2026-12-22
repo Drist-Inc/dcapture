@@ -398,6 +398,10 @@ namespace dcapture::linux_detail {
             }
         }
 
+        [[nodiscard]] bool pod_builder_overflowed(const spa_pod_builder* builder) noexcept {
+            return !builder || builder->state.offset > builder->size;
+        }
+
         // Builds a single SPA_PARAM_EnumFormat pod using type-safe SPA builder helpers (no varargs).
         const spa_pod* build_format_pod(spa_pod_builder* builder,
                                         uint32_t spa_format,
@@ -464,7 +468,7 @@ namespace dcapture::linux_detail {
             }
 
             auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(builder, &obj_frame));
-            if (!pod || spa_pod_builder_corrupted(builder))
+            if (!pod || pod_builder_overflowed(builder))
                 return nullptr;
             return pod;
         }
@@ -1264,7 +1268,7 @@ namespace dcapture::linux_detail {
                             params[param_count++] = pod;
                     }
 
-                    if (!spa_pod_builder_corrupted(&builder) && param_count > 0) {
+                    if (!pod_builder_overflowed(&builder) && param_count > 0) {
                         const int upd = pw_->stream_update_params(stream_, params.data(), param_count);
                         if (upd < 0) {
                             format_valid_ = false;

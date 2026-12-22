@@ -1,0 +1,12 @@
+build/
+cmake-build-*/
+.builds/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+.DS_Store
+__pycache__/
+*.pyc

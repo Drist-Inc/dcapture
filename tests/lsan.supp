@@ -1,0 +1,9 @@
+# System GPU/EGL/GBM/PipeWire driver shared libraries loaded via dlopen() in
+# test_linux_backend perform one-time global allocations that remain after dlclose().
+leak:<unknown module>
+leak:libEGL
+leak:libgbm
+leak:nvidia-drm_gbm
+leak:libnvidia-egl
+leak:libpipewire
+leak:libdbus

@@ -401,6 +401,13 @@ namespace {
         // Planar null checks
         DCAPTURE_CHECK(!convert_nv12_to_yuyv422(buf, 4, nullptr, 4, 4, 2, buf, 8, 4, 2));
         DCAPTURE_CHECK(!convert_i420_to_yuyv422(buf, 4, buf, 2, nullptr, 2, 4, 2, buf, 8, 4, 2));
+        // Single-pointer packed NV12 / I420 insufficient stride rejection
+        DCAPTURE_CHECK(!convert_to_yuyv422(buf, 2, 4, 2, VirtualCameraPixelFormat::Nv12, buf, 8, 4, 2));
+        DCAPTURE_CHECK(!convert_to_yuyv422(buf, 2, 4, 2, VirtualCameraPixelFormat::I420, buf, 8, 4, 2));
+        DCAPTURE_CHECK(!convert_to_bgr24_bottom_up(buf, 2, 4, 2, VirtualCameraPixelFormat::Nv12, buf, 12, 4, 2));
+        DCAPTURE_CHECK(!convert_to_bgr24_bottom_up(buf, 2, 4, 2, VirtualCameraPixelFormat::I420, buf, 12, 4, 2));
+        DCAPTURE_CHECK(!convert_to_bgra32(buf, 2, 4, 2, VirtualCameraPixelFormat::Nv12, buf, 16, 4, 2));
+        DCAPTURE_CHECK(!convert_to_bgra32(buf, 2, 4, 2, VirtualCameraPixelFormat::I420, buf, 16, 4, 2));
     }
 
     void test_sink_discovery_and_error_handling() {
@@ -414,7 +421,9 @@ namespace {
         VirtualCameraSink sink;
         DCAPTURE_CHECK(!sink.is_open());
         DCAPTURE_CHECK(sink.frames_submitted() == 0);
+        DCAPTURE_CHECK(sink.frames_delivered() == 0);
         DCAPTURE_CHECK(sink.active_device_label().empty());
+        DCAPTURE_CHECK(sink.last_error().empty());
 
         // Submitting while closed must safely return false
         std::vector<uint8_t> frame_data(16 * 8 * 4, 0);
@@ -437,6 +446,8 @@ namespace {
         std::string err;
         DCAPTURE_CHECK(!sink.open(bad_cfg, &err));
         DCAPTURE_CHECK(!err.empty());
+        DCAPTURE_CHECK(sink.last_error() == err);
+        DCAPTURE_CHECK(sink.frames_delivered() == 0);
         DCAPTURE_CHECK(!sink.is_open());
 
         // Invalid fps must fail cleanly
@@ -445,6 +456,8 @@ namespace {
         err.clear();
         DCAPTURE_CHECK(!sink.open(bad_fps, &err));
         DCAPTURE_CHECK(!err.empty());
+        DCAPTURE_CHECK(sink.last_error() == err);
+        DCAPTURE_CHECK(!sink.is_open());
 
         // Nonexistent device path on Linux must fail safely without crashing
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -471,7 +484,9 @@ namespace {
         VirtualCameraSink moved_sink(std::move(sink));
         DCAPTURE_CHECK(!sink.is_open());
         DCAPTURE_CHECK(sink.frames_submitted() == 0);
+        DCAPTURE_CHECK(sink.frames_delivered() == 0);
         DCAPTURE_CHECK(sink.active_device_label().empty());
+        DCAPTURE_CHECK(sink.last_error().empty());
         sink.close();
         DCAPTURE_CHECK(!moved_sink.is_open());
         moved_sink.close();

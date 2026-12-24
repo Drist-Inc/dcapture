@@ -209,6 +209,8 @@ namespace dcapture {
         [[nodiscard]] bool is_open() const noexcept;
         [[nodiscard]] std::string active_device_label() const;
         [[nodiscard]] uint64_t frames_submitted() const noexcept;
+        [[nodiscard]] uint64_t frames_delivered() const noexcept;
+        [[nodiscard]] std::string last_error() const;
 
         bool submit_frame(const uint8_t* data,
                           uint32_t stride,

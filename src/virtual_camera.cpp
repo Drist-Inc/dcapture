@@ -111,6 +111,51 @@ namespace dcapture {
             return static_cast<size_t>(stride) <= std::numeric_limits<size_t>::max() / static_cast<size_t>(height);
         }
 
+        [[nodiscard]] constexpr bool checked_packed_nv12_offsets(uint32_t src_stride,
+                                                                 uint32_t src_width,
+                                                                 uint32_t src_height,
+                                                                 size_t& uv_offset_out) noexcept {
+            const uint32_t min_stride = (src_width + 1u) & ~1u;
+            const uint32_t chroma_h = (src_height + 1u) / 2u;
+            if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                return false;
+            if (!valid_plane_bytes(src_stride, min_stride, chroma_h))
+                return false;
+            const size_t y_bytes = static_cast<size_t>(src_stride) * src_height;
+            const size_t uv_bytes = static_cast<size_t>(src_stride) * chroma_h;
+            if (uv_bytes > std::numeric_limits<size_t>::max() - y_bytes)
+                return false;
+            uv_offset_out = y_bytes;
+            return true;
+        }
+
+        [[nodiscard]] constexpr bool checked_packed_i420_offsets(uint32_t src_stride,
+                                                                 uint32_t src_width,
+                                                                 uint32_t src_height,
+                                                                 uint32_t& uv_stride_out,
+                                                                 size_t& u_offset_out,
+                                                                 size_t& v_offset_out) noexcept {
+            const uint32_t min_stride = (src_width + 1u) & ~1u;
+            const uint32_t chroma_w = (src_width + 1u) / 2u;
+            const uint32_t chroma_h = (src_height + 1u) / 2u;
+            const uint32_t uv_stride = src_stride / 2u;
+            if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                return false;
+            if (!valid_plane_bytes(uv_stride, chroma_w, chroma_h))
+                return false;
+            const size_t y_bytes = static_cast<size_t>(src_stride) * src_height;
+            const size_t plane_uv_bytes = static_cast<size_t>(uv_stride) * chroma_h;
+            if (plane_uv_bytes > std::numeric_limits<size_t>::max() - y_bytes)
+                return false;
+            const size_t y_plus_u = y_bytes + plane_uv_bytes;
+            if (plane_uv_bytes > std::numeric_limits<size_t>::max() - y_plus_u)
+                return false;
+            uv_stride_out = uv_stride;
+            u_offset_out = y_bytes;
+            v_offset_out = y_plus_u;
+            return true;
+        }
+
         [[nodiscard]] constexpr bool validate_nv12_src(const uint8_t* y_plane,
                                                        uint32_t y_stride,
                                                        const uint8_t* uv_plane,
@@ -636,24 +681,22 @@ namespace dcapture {
             }
 
             case VirtualCameraPixelFormat::Nv12: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                size_t uv_offset = 0;
+                if (!checked_packed_nv12_offsets(src_stride, src_width, src_height, uv_offset))
                     return false;
-                const uint8_t* uv_plane = src + static_cast<size_t>(src_stride) * src_height;
+                const uint8_t* uv_plane = src + uv_offset;
                 return convert_nv12_to_yuyv422(
                     src, src_stride, uv_plane, src_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
 
             case VirtualCameraPixelFormat::I420: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                uint32_t uv_stride = 0;
+                size_t u_offset = 0;
+                size_t v_offset = 0;
+                if (!checked_packed_i420_offsets(src_stride, src_width, src_height, uv_stride, u_offset, v_offset))
                     return false;
-                const uint32_t uv_stride = src_stride / 2u;
-                const uint32_t chroma_h = (src_height + 1u) / 2u;
-                if (!valid_plane_bytes(uv_stride, (src_width + 1u) / 2u, chroma_h))
-                    return false;
-                const uint8_t* u_plane = src + static_cast<size_t>(src_stride) * src_height;
-                const uint8_t* v_plane = u_plane + static_cast<size_t>(uv_stride) * chroma_h;
+                const uint8_t* u_plane = src + u_offset;
+                const uint8_t* v_plane = src + v_offset;
                 return convert_i420_to_yuyv422(
                     src, src_stride, u_plane, uv_stride, v_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
@@ -738,24 +781,22 @@ namespace dcapture {
                 return true;
 
             case VirtualCameraPixelFormat::Nv12: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                size_t uv_offset = 0;
+                if (!checked_packed_nv12_offsets(src_stride, src_width, src_height, uv_offset))
                     return false;
-                const uint8_t* uv_plane = src + static_cast<size_t>(src_stride) * src_height;
+                const uint8_t* uv_plane = src + uv_offset;
                 return convert_nv12_to_bgr24_bottom_up(
                     src, src_stride, uv_plane, src_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
 
             case VirtualCameraPixelFormat::I420: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                uint32_t uv_stride = 0;
+                size_t u_offset = 0;
+                size_t v_offset = 0;
+                if (!checked_packed_i420_offsets(src_stride, src_width, src_height, uv_stride, u_offset, v_offset))
                     return false;
-                const uint32_t uv_stride = src_stride / 2u;
-                const uint32_t chroma_h = (src_height + 1u) / 2u;
-                if (!valid_plane_bytes(uv_stride, (src_width + 1u) / 2u, chroma_h))
-                    return false;
-                const uint8_t* u_plane = src + static_cast<size_t>(src_stride) * src_height;
-                const uint8_t* v_plane = u_plane + static_cast<size_t>(uv_stride) * chroma_h;
+                const uint8_t* u_plane = src + u_offset;
+                const uint8_t* v_plane = src + v_offset;
                 return convert_i420_to_bgr24_bottom_up(
                     src, src_stride, u_plane, uv_stride, v_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
@@ -840,24 +881,22 @@ namespace dcapture {
                 return true;
 
             case VirtualCameraPixelFormat::Nv12: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                size_t uv_offset = 0;
+                if (!checked_packed_nv12_offsets(src_stride, src_width, src_height, uv_offset))
                     return false;
-                const uint8_t* uv_plane = src + static_cast<size_t>(src_stride) * src_height;
+                const uint8_t* uv_plane = src + uv_offset;
                 return convert_nv12_to_bgra32(
                     src, src_stride, uv_plane, src_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
 
             case VirtualCameraPixelFormat::I420: {
-                const uint32_t min_stride = (src_width + 1u) & ~1u;
-                if (!valid_plane_bytes(src_stride, min_stride, src_height))
+                uint32_t uv_stride = 0;
+                size_t u_offset = 0;
+                size_t v_offset = 0;
+                if (!checked_packed_i420_offsets(src_stride, src_width, src_height, uv_stride, u_offset, v_offset))
                     return false;
-                const uint32_t uv_stride = src_stride / 2u;
-                const uint32_t chroma_h = (src_height + 1u) / 2u;
-                if (!valid_plane_bytes(uv_stride, (src_width + 1u) / 2u, chroma_h))
-                    return false;
-                const uint8_t* u_plane = src + static_cast<size_t>(src_stride) * src_height;
-                const uint8_t* v_plane = u_plane + static_cast<size_t>(uv_stride) * chroma_h;
+                const uint8_t* u_plane = src + u_offset;
+                const uint8_t* v_plane = src + v_offset;
                 return convert_i420_to_bgra32(
                     src, src_stride, u_plane, uv_stride, v_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
             }
@@ -874,6 +913,7 @@ namespace dcapture {
     struct VirtualCameraSink::Impl {
         std::atomic<bool> open_{false};
         std::atomic<uint64_t> frames_submitted_{0};
+        std::atomic<uint64_t> frames_delivered_{0};
 
         // Lock ordering: submit_mutex -> queue_mutex (never reversed).
         std::mutex submit_mutex;
@@ -886,6 +926,7 @@ namespace dcapture {
         uint32_t out_stride = 0;
         size_t frame_bytes = 0;
         std::string active_label;
+        std::string last_error_msg;
 
         std::vector<uint8_t> producer_buf;
         std::vector<uint8_t> pending_buf;
@@ -895,6 +936,14 @@ namespace dcapture {
         std::thread writer_thread;
 
         ~Impl() { close(); }
+
+        void record_error(std::string* error_out, std::string msg) {
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex);
+                last_error_msg = msg;
+            }
+            set_error(error_out, std::move(msg));
+        }
 
         void close_locked() {
             open_.store(false, std::memory_order_release);
@@ -938,23 +987,54 @@ namespace dcapture {
 
                 size_t written = 0;
                 const size_t total = frame_bytes;
+                bool write_failed = false;
+                int write_errno = 0;
                 while (written < total && open_.load(std::memory_order_acquire)) {
                     const ssize_t rc = ::write(fd, writer_buf.data() + written, total - written);
                     if (rc > 0) {
                         written += static_cast<size_t>(rc);
                         continue;
                     }
-                    if (rc == -1 && errno == EINTR)
+                    if (rc == 0) {
+                        write_failed = true;
+                        write_errno = EIO;
+                        break;
+                    }
+                    if (errno == EINTR)
                         continue;
-                    if (rc == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
                         pollfd pfd{};
                         pfd.fd = fd;
                         pfd.events = POLLOUT;
                         const int prc = ::poll(&pfd, 1, 50);
-                        if (prc < 0 && errno != EINTR)
+                        if (prc < 0 && errno != EINTR) {
+                            write_failed = true;
+                            write_errno = errno;
                             break;
+                        }
+                        if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                            write_failed = true;
+                            write_errno = EIO;
+                            break;
+                        }
                         continue;
                     }
+                    write_failed = true;
+                    write_errno = errno;
+                    break;
+                }
+
+                if (written == total) {
+                    frames_delivered_.fetch_add(1, std::memory_order_relaxed);
+                } else if (write_failed) {
+                    {
+                        std::lock_guard<std::mutex> qlock(queue_mutex);
+                        if (last_error_msg.empty())
+                            last_error_msg = std::string("V4L2 write failed: ") + std::strerror(write_errno);
+                        has_pending = false;
+                        stop_requested = true;
+                    }
+                    open_.store(false, std::memory_order_release);
                     break;
                 }
             }
@@ -963,9 +1043,16 @@ namespace dcapture {
         bool open(const VirtualCameraConfig& cfg, std::string* error_out) {
             std::lock_guard<std::mutex> lock(submit_mutex);
             close_locked();
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex);
+                last_error_msg.clear();
+            }
 
-            if (!validate_config(cfg, true, error_out))
+            std::string validation_err;
+            if (!validate_config(cfg, true, &validation_err)) {
+                record_error(error_out, std::move(validation_err));
                 return false;
+            }
 
             std::string device_path = cfg.device_id;
             if (device_path.empty()) {
@@ -985,14 +1072,14 @@ namespace dcapture {
                     }
                 }
                 if (device_path.empty()) {
-                    set_error(error_out, "No ready V4L2 video output device found. " + VirtualCameraSink::setup_hint());
+                    record_error(error_out, "No ready V4L2 video output device found. " + VirtualCameraSink::setup_hint());
                     return false;
                 }
             }
 
             const int opened_fd = ::open(device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
             if (opened_fd < 0) {
-                set_error(error_out, "Failed to open " + device_path + ": " + std::strerror(errno));
+                record_error(error_out, "Failed to open " + device_path + ": " + std::strerror(errno));
                 return false;
             }
 
@@ -1000,14 +1087,14 @@ namespace dcapture {
             if (ioctl_retry(opened_fd, VIDIOC_QUERYCAP, &cap) != 0) {
                 const int err = errno;
                 ::close(opened_fd);
-                set_error(error_out, "VIDIOC_QUERYCAP failed on " + device_path + ": " + std::strerror(err));
+                record_error(error_out, "VIDIOC_QUERYCAP failed on " + device_path + ": " + std::strerror(err));
                 return false;
             }
 
             const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
             if ((caps & V4L2_CAP_VIDEO_OUTPUT) == 0) {
                 ::close(opened_fd);
-                set_error(error_out, device_path + " does not advertise V4L2_CAP_VIDEO_OUTPUT");
+                record_error(error_out, device_path + " does not advertise V4L2_CAP_VIDEO_OUTPUT");
                 return false;
             }
 
@@ -1024,13 +1111,13 @@ namespace dcapture {
             if (ioctl_retry(opened_fd, VIDIOC_S_FMT, &fmt) != 0) {
                 const int err = errno;
                 ::close(opened_fd);
-                set_error(error_out, "VIDIOC_S_FMT (YUYV) failed on " + device_path + ": " + std::strerror(err));
+                record_error(error_out, "VIDIOC_S_FMT (YUYV) failed on " + device_path + ": " + std::strerror(err));
                 return false;
             }
 
             if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV || !valid_yuyv_dims(fmt.fmt.pix.width, fmt.fmt.pix.height)) {
                 ::close(opened_fd);
-                set_error(error_out, "Device rejected YUYV422 output format on " + device_path);
+                record_error(error_out, "Device rejected YUYV422 output format on " + device_path);
                 return false;
             }
 
@@ -1039,7 +1126,7 @@ namespace dcapture {
             const uint32_t negotiated_stride = std::max(fmt.fmt.pix.bytesperline, negotiated_w * 2u);
             if (!valid_plane_bytes(negotiated_stride, negotiated_w * 2u, negotiated_h)) {
                 ::close(opened_fd);
-                set_error(error_out, "Negotiated V4L2 frame dimensions overflow buffer size");
+                record_error(error_out, "Negotiated V4L2 frame dimensions overflow buffer size");
                 return false;
             }
             const size_t min_bytes = static_cast<size_t>(negotiated_stride) * negotiated_h;
@@ -1064,9 +1151,11 @@ namespace dcapture {
             pending_buf.assign(total_bytes, 0);
             writer_buf.assign(total_bytes, 0);
             frames_submitted_.store(0, std::memory_order_relaxed);
+            frames_delivered_.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> qlock(queue_mutex);
                 active_label = std::move(card);
+                last_error_msg.clear();
                 has_pending = false;
                 stop_requested = false;
             }
@@ -1086,6 +1175,8 @@ namespace dcapture {
                 return false;
             {
                 std::lock_guard<std::mutex> qlock(queue_mutex);
+                if (stop_requested)
+                    return false;
                 std::swap(producer_buf, pending_buf);
                 has_pending = true;
             }
@@ -1148,8 +1239,14 @@ namespace dcapture {
 #elif defined(_WIN32)
 
     struct VirtualCameraSink::Impl {
+        static_assert(alignof(VirtualCameraSharedHeader) >= std::atomic_ref<uint64_t>::required_alignment);
+        static_assert((offsetof(VirtualCameraSharedHeader, seq) % std::atomic_ref<uint64_t>::required_alignment) == 0);
+        static_assert((offsetof(VirtualCameraSharedHeader, timestamp_ns) % std::atomic_ref<uint64_t>::required_alignment) == 0);
+        static_assert((offsetof(VirtualCameraSharedHeader, active) % std::atomic_ref<uint32_t>::required_alignment) == 0);
+
         std::atomic<bool> open_{false};
         std::atomic<uint64_t> frames_submitted_{0};
+        std::atomic<uint64_t> frames_delivered_{0};
 
         std::mutex submit_mutex;
         mutable std::mutex label_mutex;
@@ -1162,16 +1259,24 @@ namespace dcapture {
         uint32_t out_stride = 0;
         uint64_t seq = 0;
         std::string active_label;
+        std::string last_error_msg;
 
         ~Impl() { close(); }
+
+        void record_error(std::string* error_out, std::string msg) {
+            {
+                std::lock_guard<std::mutex> llock(label_mutex);
+                last_error_msg = msg;
+            }
+            set_error(error_out, std::move(msg));
+        }
 
         void close_locked() {
             open_.store(false, std::memory_order_release);
             if (mapped_view) {
                 auto* hdr = reinterpret_cast<VirtualCameraSharedHeader*>(mapped_view);
-                std::atomic_thread_fence(std::memory_order_release);
-                hdr->active = 0;
-                ::MemoryBarrier();
+                std::atomic_ref<uint32_t>(hdr->active).store(0u, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 ::UnmapViewOfFile(mapped_view);
                 mapped_view = nullptr;
             }
@@ -1198,18 +1303,25 @@ namespace dcapture {
         bool open(const VirtualCameraConfig& cfg, std::string* error_out) {
             std::lock_guard<std::mutex> lock(submit_mutex);
             close_locked();
+            {
+                std::lock_guard<std::mutex> llock(label_mutex);
+                last_error_msg.clear();
+            }
 
-            if (!validate_config(cfg, false, error_out))
+            std::string validation_err;
+            if (!validate_config(cfg, false, &validation_err)) {
+                record_error(error_out, std::move(validation_err));
                 return false;
+            }
 
             const uint32_t stride = (cfg.width * 3u + 3u) & ~3u;
             if (!valid_plane_bytes(stride, cfg.width * 3u, cfg.height)) {
-                set_error(error_out, "Virtual camera frame size overflow");
+                record_error(error_out, "Virtual camera frame size overflow");
                 return false;
             }
             const size_t payload_bytes = static_cast<size_t>(stride) * cfg.height;
             if (payload_bytes > std::numeric_limits<size_t>::max() - sizeof(VirtualCameraSharedHeader)) {
-                set_error(error_out, "Virtual camera shared memory size overflow");
+                record_error(error_out, "Virtual camera shared memory size overflow");
                 return false;
             }
             const size_t total_bytes = sizeof(VirtualCameraSharedHeader) + payload_bytes;
@@ -1220,7 +1332,7 @@ namespace dcapture {
                                                                        : std::string(kDefaultWindowsVirtualCameraShmName));
             const std::wstring shm_wide = utf8_to_wide(shm_utf8);
             if (shm_wide.empty()) {
-                set_error(error_out, "Invalid virtual camera shared memory name");
+                record_error(error_out, "Invalid virtual camera shared memory name");
                 return false;
             }
 
@@ -1229,7 +1341,7 @@ namespace dcapture {
             HANDLE hmap = ::CreateFileMappingW(
                 INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, size_high, size_low, shm_wide.c_str());
             if (!hmap) {
-                set_error(error_out, "CreateFileMappingW failed with error " + std::to_string(::GetLastError()));
+                record_error(error_out, "CreateFileMappingW failed with error " + std::to_string(::GetLastError()));
                 return false;
             }
 
@@ -1237,7 +1349,7 @@ namespace dcapture {
             if (!view) {
                 const DWORD err = ::GetLastError();
                 ::CloseHandle(hmap);
-                set_error(error_out, "MapViewOfFile failed with error " + std::to_string(err));
+                record_error(error_out, "MapViewOfFile failed with error " + std::to_string(err));
                 return false;
             }
 
@@ -1253,10 +1365,11 @@ namespace dcapture {
             init.fps_den = cfg.fps_den;
             init.seq = 0;
             init.timestamp_ns = 0;
-            init.active = 1;
+            init.active = 0;
             std::memcpy(hdr, &init, sizeof(init));
             std::memset(static_cast<uint8_t*>(view) + sizeof(VirtualCameraSharedHeader), 0, payload_bytes);
-            ::MemoryBarrier();
+            std::atomic_thread_fence(std::memory_order_release);
+            std::atomic_ref<uint32_t>(hdr->active).store(1u, std::memory_order_release);
 
             mapping = hmap;
             mapped_view = static_cast<uint8_t*>(view);
@@ -1266,9 +1379,11 @@ namespace dcapture {
             out_stride = stride;
             seq = 0;
             frames_submitted_.store(0, std::memory_order_relaxed);
+            frames_delivered_.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> llock(label_mutex);
                 active_label = cfg.label.empty() ? "DCapture Virtual Cam" : cfg.label;
+                last_error_msg.clear();
             }
             open_.store(true, std::memory_order_release);
             return true;
@@ -1284,26 +1399,25 @@ namespace dcapture {
 
             auto* hdr = reinterpret_cast<VirtualCameraSharedHeader*>(mapped_view);
             uint8_t* payload = mapped_view + sizeof(VirtualCameraSharedHeader);
+            std::atomic_ref<uint64_t> seq_ref(hdr->seq);
 
             // Seqlock write begin (odd sequence number).
             const uint64_t odd_seq = seq + 1u;
-            hdr->seq = odd_seq;
-            ::MemoryBarrier();
+            seq_ref.store(odd_seq, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
 
             const bool ok = convert_fn(payload, out_stride, out_width, out_height);
             if (!ok) {
-                ::MemoryBarrier();
-                hdr->seq = seq;
+                seq_ref.store(seq, std::memory_order_release);
                 return false;
             }
 
-            hdr->timestamp_ns = timestamp_ns;
-            ::MemoryBarrier();
+            std::atomic_ref<uint64_t>(hdr->timestamp_ns).store(timestamp_ns, std::memory_order_relaxed);
             seq = odd_seq + 1u;
-            hdr->seq = seq;
-            ::MemoryBarrier();
+            seq_ref.store(seq, std::memory_order_release);
 
             frames_submitted_.fetch_add(1, std::memory_order_relaxed);
+            frames_delivered_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
     };
@@ -1354,8 +1468,14 @@ namespace dcapture {
 #elif defined(__APPLE__)
 
     struct VirtualCameraSink::Impl {
+        static_assert(alignof(VirtualCameraSharedHeader) >= std::atomic_ref<uint64_t>::required_alignment);
+        static_assert((offsetof(VirtualCameraSharedHeader, seq) % std::atomic_ref<uint64_t>::required_alignment) == 0);
+        static_assert((offsetof(VirtualCameraSharedHeader, timestamp_ns) % std::atomic_ref<uint64_t>::required_alignment) == 0);
+        static_assert((offsetof(VirtualCameraSharedHeader, active) % std::atomic_ref<uint32_t>::required_alignment) == 0);
+
         std::atomic<bool> open_{false};
         std::atomic<uint64_t> frames_submitted_{0};
+        std::atomic<uint64_t> frames_delivered_{0};
 
         std::mutex submit_mutex;
         mutable std::mutex label_mutex;
@@ -1369,15 +1489,24 @@ namespace dcapture {
         uint64_t seq = 0;
         std::string shm_name;
         std::string active_label;
+        std::string last_error_msg;
 
         ~Impl() { close(); }
+
+        void record_error(std::string* error_out, std::string msg) {
+            {
+                std::lock_guard<std::mutex> llock(label_mutex);
+                last_error_msg = msg;
+            }
+            set_error(error_out, std::move(msg));
+        }
 
         void close_locked() {
             open_.store(false, std::memory_order_release);
             if (mapped_view && mapped_view != MAP_FAILED) {
                 auto* hdr = reinterpret_cast<VirtualCameraSharedHeader*>(mapped_view);
-                __atomic_store_n(&hdr->active, 0u, __ATOMIC_RELEASE);
-                std::atomic_thread_fence(std::memory_order_release);
+                std::atomic_ref<uint32_t>(hdr->active).store(0u, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 ::munmap(mapped_view, mapped_size);
                 mapped_view = nullptr;
             }
@@ -1408,18 +1537,25 @@ namespace dcapture {
         bool open(const VirtualCameraConfig& cfg, std::string* error_out) {
             std::lock_guard<std::mutex> lock(submit_mutex);
             close_locked();
+            {
+                std::lock_guard<std::mutex> llock(label_mutex);
+                last_error_msg.clear();
+            }
 
-            if (!validate_config(cfg, false, error_out))
+            std::string validation_err;
+            if (!validate_config(cfg, false, &validation_err)) {
+                record_error(error_out, std::move(validation_err));
                 return false;
+            }
 
             const uint32_t stride = cfg.width * 4u;
             if (!valid_plane_bytes(stride, cfg.width * 4u, cfg.height)) {
-                set_error(error_out, "Virtual camera frame size overflow");
+                record_error(error_out, "Virtual camera frame size overflow");
                 return false;
             }
             const size_t payload_bytes = static_cast<size_t>(stride) * cfg.height;
             if (payload_bytes > std::numeric_limits<size_t>::max() - sizeof(VirtualCameraSharedHeader)) {
-                set_error(error_out, "Virtual camera shared memory size overflow");
+                record_error(error_out, "Virtual camera shared memory size overflow");
                 return false;
             }
             const size_t total_bytes = sizeof(VirtualCameraSharedHeader) + payload_bytes;
@@ -1433,7 +1569,7 @@ namespace dcapture {
 
             const int fd = ::shm_open(name.c_str(), O_CREAT | O_RDWR, 0666);
             if (fd < 0) {
-                set_error(error_out, "shm_open(" + name + ") failed: " + std::strerror(errno));
+                record_error(error_out, "shm_open(" + name + ") failed: " + std::strerror(errno));
                 return false;
             }
 
@@ -1441,7 +1577,7 @@ namespace dcapture {
                 const int err = errno;
                 ::close(fd);
                 ::shm_unlink(name.c_str());
-                set_error(error_out, "ftruncate(" + name + ") failed: " + std::strerror(err));
+                record_error(error_out, "ftruncate(" + name + ") failed: " + std::strerror(err));
                 return false;
             }
 
@@ -1450,7 +1586,7 @@ namespace dcapture {
                 const int err = errno;
                 ::close(fd);
                 ::shm_unlink(name.c_str());
-                set_error(error_out, "mmap(" + name + ") failed: " + std::strerror(err));
+                record_error(error_out, "mmap(" + name + ") failed: " + std::strerror(err));
                 return false;
             }
 
@@ -1466,10 +1602,11 @@ namespace dcapture {
             init.fps_den = cfg.fps_den;
             init.seq = 0;
             init.timestamp_ns = 0;
-            init.active = 1;
+            init.active = 0;
             std::memcpy(hdr, &init, sizeof(init));
             std::memset(static_cast<uint8_t*>(view) + sizeof(VirtualCameraSharedHeader), 0, payload_bytes);
             std::atomic_thread_fence(std::memory_order_release);
+            std::atomic_ref<uint32_t>(hdr->active).store(1u, std::memory_order_release);
 
             shm_fd = fd;
             mapped_view = static_cast<uint8_t*>(view);
@@ -1480,9 +1617,11 @@ namespace dcapture {
             seq = 0;
             shm_name = std::move(name);
             frames_submitted_.store(0, std::memory_order_relaxed);
+            frames_delivered_.store(0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> llock(label_mutex);
                 active_label = cfg.label.empty() ? "DCapture Virtual Cam" : cfg.label;
+                last_error_msg.clear();
             }
             open_.store(true, std::memory_order_release);
             return true;
@@ -1498,23 +1637,24 @@ namespace dcapture {
 
             auto* hdr = reinterpret_cast<VirtualCameraSharedHeader*>(mapped_view);
             uint8_t* payload = mapped_view + sizeof(VirtualCameraSharedHeader);
+            std::atomic_ref<uint64_t> seq_ref(hdr->seq);
 
             const uint64_t odd_seq = seq + 1u;
-            __atomic_store_n(&hdr->seq, odd_seq, __ATOMIC_RELEASE);
-            std::atomic_thread_fence(std::memory_order_release);
+            seq_ref.store(odd_seq, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
 
             const bool ok = convert_fn(payload, out_stride, out_width, out_height);
             if (!ok) {
-                __atomic_store_n(&hdr->seq, seq, __ATOMIC_RELEASE);
+                seq_ref.store(seq, std::memory_order_release);
                 return false;
             }
 
-            hdr->timestamp_ns = timestamp_ns;
-            std::atomic_thread_fence(std::memory_order_release);
+            std::atomic_ref<uint64_t>(hdr->timestamp_ns).store(timestamp_ns, std::memory_order_relaxed);
             seq = odd_seq + 1u;
-            __atomic_store_n(&hdr->seq, seq, __ATOMIC_RELEASE);
+            seq_ref.store(seq, std::memory_order_release);
 
             frames_submitted_.fetch_add(1, std::memory_order_relaxed);
+            frames_delivered_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
     };
@@ -1551,10 +1691,18 @@ namespace dcapture {
     struct VirtualCameraSink::Impl {
         std::atomic<bool> open_{false};
         std::atomic<uint64_t> frames_submitted_{0};
+        std::atomic<uint64_t> frames_delivered_{0};
+        mutable std::mutex error_mutex;
+        std::string last_error_msg;
 
         void close() {}
         bool open(const VirtualCameraConfig&, std::string* error_out) {
-            set_error(error_out, "Virtual camera output is not supported on this platform");
+            std::string msg = "Virtual camera output is not supported on this platform";
+            {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                last_error_msg = msg;
+            }
+            set_error(error_out, std::move(msg));
             return false;
         }
     };
@@ -1607,6 +1755,25 @@ namespace dcapture {
 
     uint64_t VirtualCameraSink::frames_submitted() const noexcept {
         return impl_ ? impl_->frames_submitted_.load(std::memory_order_relaxed) : 0;
+    }
+
+    uint64_t VirtualCameraSink::frames_delivered() const noexcept {
+        return impl_ ? impl_->frames_delivered_.load(std::memory_order_relaxed) : 0;
+    }
+
+    std::string VirtualCameraSink::last_error() const {
+        if (!impl_)
+            return {};
+#if defined(__linux__) && !defined(__ANDROID__)
+        std::lock_guard<std::mutex> qlock(impl_->queue_mutex);
+        return impl_->last_error_msg;
+#elif defined(_WIN32) || defined(__APPLE__)
+        std::lock_guard<std::mutex> llock(impl_->label_mutex);
+        return impl_->last_error_msg;
+#else
+        std::lock_guard<std::mutex> elock(impl_->error_mutex);
+        return impl_->last_error_msg;
+#endif
     }
 
     bool VirtualCameraSink::submit_frame(const uint8_t* data,

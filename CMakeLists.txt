@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dcapture VERSION 0.1.4 LANGUAGES CXX)
+project(dcapture VERSION 0.2.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

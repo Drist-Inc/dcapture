@@ -327,7 +327,12 @@ if(DCAPTURE_BUILD_TESTS)
         target_compile_features(${test_name} PRIVATE cxx_std_23)
         set_target_properties(${test_name} PROPERTIES CXX_EXTENSIONS OFF)
         dcapture_apply_flags(${test_name} FALSE)
-        add_test(NAME ${test_name} COMMAND ${test_name})
+        if(DCAPTURE_ENABLE_TSAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-DTEST_PROGRAM=$<TARGET_FILE:${test_name}>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tsan.cmake")
+        else()
+            add_test(NAME ${test_name} COMMAND ${test_name})
+        endif()
         set_tests_properties(${test_name} PROPERTIES TIMEOUT 30)
     endforeach()
 

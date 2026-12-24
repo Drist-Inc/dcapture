@@ -11,6 +11,7 @@ option(DCAPTURE_ENABLE_SANITIZERS "Enable ASan + UBSan" OFF)
 option(DCAPTURE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(DCAPTURE_REQUIRE_Z3 "Fail configure if python3+z3 are unavailable for formal checks" OFF)
 option(DCAPTURE_ENABLE_PLATFORM_BACKENDS "Compile native platform capture backends (Linux/Windows/macOS)" ON)
+option(DCAPTURE_BUILD_VCAM_WIN "Build optional Windows DirectShow virtual camera COM filter DLL" OFF)
 
 if(DCAPTURE_ENABLE_SANITIZERS AND DCAPTURE_ENABLE_TSAN)
     message(FATAL_ERROR "DCAPTURE_ENABLE_SANITIZERS and DCAPTURE_ENABLE_TSAN are mutually exclusive")
@@ -30,6 +31,7 @@ set(DCAPTURE_SOURCES
     src/core/types.cpp
     src/core/pacing.cpp
     src/core/capture_loop.cpp
+    src/virtual_camera.cpp
 )
 
 if(DCAPTURE_ENABLE_PLATFORM_BACKENDS)
@@ -277,6 +279,33 @@ endfunction()
 
 dcapture_apply_flags(dcapture TRUE)
 
+if(DCAPTURE_BUILD_VCAM_WIN)
+    if(WIN32)
+        add_library(dcapture_vcam SHARED
+            extras/vcam_win/dcapture_vcam.cpp
+            extras/vcam_win/dcapture_vcam.def
+        )
+        target_compile_features(dcapture_vcam PRIVATE cxx_std_23)
+        set_target_properties(dcapture_vcam PROPERTIES
+            CXX_EXTENSIONS OFF
+            PREFIX ""
+            OUTPUT_NAME "dcapture_vcam"
+        )
+        target_include_directories(dcapture_vcam PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_link_libraries(dcapture_vcam PRIVATE
+            ole32
+            oleaut32
+            strmiids
+            uuid
+            advapi32
+            user32
+        )
+        dcapture_apply_flags(dcapture_vcam FALSE)
+    else()
+        message(STATUS "dcapture: DCAPTURE_BUILD_VCAM_WIN is Windows-only; skipping dcapture_vcam target")
+    endif()
+endif()
+
 if(DCAPTURE_INSTALL)
     install(TARGETS dcapture
         EXPORT dcaptureTargets
@@ -314,6 +343,7 @@ if(DCAPTURE_BUILD_TESTS)
         test_bgra
         test_pacing
         test_capture_loop
+        virtual_camera_test
     )
 
     if(DCAPTURE_ENABLE_PLATFORM_BACKENDS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID

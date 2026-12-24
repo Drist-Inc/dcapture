@@ -16,6 +16,11 @@ Standalone, cross-platform C++23 library for low-latency desktop screen and wind
   - **Bounded surface pool tracker (`SlotPoolState`)**: fixed-capacity ring allocation (up to `kMaxSurfaceSlots`) with O(N) wrap-around reuse.
   - **Backend wait contract**: custom `CaptureBackend` implementations overriding `wait_for_frame(deadline)` must retain pre-wait `wake()` signals (for example, via a generation counter or auto-reset event) so control updates and `stop()` never block for a full polling interval.
 - **Zero-sleep unit tests & formal Z3 proofs**: `tests/formal/verify_dcapture_z3.py` verifies mathematical and 64-bit finite-width models of geometry fitting, NV12 even-dimension rounding, BGRA byte-size equivalence, unrolled slot-pool cursor scanning, pacer non-starvation/catch-up bounds, and hold/demand/heartbeat safety and liveness, paired with targeted mutant refutations.
+- **Cross-platform Virtual Camera sink (`dcapture/virtual_camera.hpp`)**:
+  - Pure C++23 `dcapture::VirtualCameraSink` with zero Qt or extra runtime link dependencies, supporting `BGRA32`, `BGR24`, `YUYV422`, `NV12`, and `I420` inputs (plus automatic nearest-neighbor resizing and `CapturedFrame` CPU convenience submission).
+  - **Linux**: discovers and streams `YUYV422` to `v4l2loopback` (`/dev/video0..63`) via a non-blocking latest-frame-wins background writer thread.
+  - **Windows**: publishes bottom-up `BGR24` frames to shared memory (`Local\DCaptureVirtualCamFrame_v1`) with an ABI-pinned 64-byte seqlock header for the optional DirectShow COM filter (`extras/vcam_win/`, enabled via `-DDCAPTURE_BUILD_VCAM_WIN=ON`).
+  - **macOS**: publishes top-down `BGRA32` frames to POSIX shared memory (`/dcapture_vcam_v1`) for the CoreMediaIO Camera Extension template (`extras/vcam_macos/`).
 
 ## Building & Installing
 
@@ -54,6 +59,7 @@ target_link_libraries(my_app PRIVATE dcapture::dcapture)
 | `DCAPTURE_ENABLE_TSAN` | `OFF` | Build with ThreadSanitizer (mutually exclusive with ASan/UBSan) |
 | `DCAPTURE_REQUIRE_Z3` | `OFF` | Fail configure if `python3` + `z3` are unavailable (requires `DCAPTURE_BUILD_TESTS=ON`) |
 | `DCAPTURE_ENABLE_PLATFORM_BACKENDS` | `ON` | Build native Linux/Windows/macOS backends (`OFF` builds standalone core only) |
+| `DCAPTURE_BUILD_VCAM_WIN` | `OFF` | Build optional Windows DirectShow virtual camera COM filter DLL (`dcapture_vcam.dll`) |
 
 ## BGRA validation
 

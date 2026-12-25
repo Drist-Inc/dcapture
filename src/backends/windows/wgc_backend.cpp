@@ -794,13 +794,37 @@ WgcBackend::Impl::process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured) {
   source->GetDesc(&desc);
 
   if (content.Width != pool_size.Width || content.Height != pool_size.Height) {
+    const bool grew_beyond_surface =
+        content.Width > static_cast<INT32>(desc.Width) ||
+        content.Height > static_cast<INT32>(desc.Height);
+    if (grew_beyond_surface) {
+      // Release the clipped frame before recreating the frame pool so drivers
+      // never reject Recreate while holding an outdated surface lease.
+      source.Reset();
+      access.Reset();
+      surface.Reset();
+      close_winrt_object(captured);
+      captured.Reset();
+      frame_closer.disarm();
+    }
+
     const HRESULT hr = frame_pool->Recreate(direct3d_device.Get(), kPixelFormat,
                                             kPoolBuffers, content);
     if (FAILED(hr)) {
-      const bool lost =
-          is_device_lost_hr(hr) || FAILED(device->GetDeviceRemovedReason());
+      if (config.kind == SourceKind::Window &&
+          (!target_hwnd || !IsWindow(target_hwnd))) {
+        return PollResult{PollStatus::Ended, std::nullopt,
+                          "target window closed during resize", false};
+      }
+      if (config.kind == SourceKind::Window &&
+          is_window_hidden_or_cloaked(config.source_id)) {
+        return PollResult{PollStatus::Paused, std::nullopt,
+                          "target window hidden during resize", false};
+      }
+      // Treat transient Recreate failures during rapid resize as DeviceLost so
+      // CaptureSession cleanly restarts WGC instead of permanently terminating.
       return PollResult{
-          lost ? PollStatus::DeviceLost : PollStatus::Failed, std::nullopt,
+          PollStatus::DeviceLost, std::nullopt,
           detail::describe_hr("Direct3D11CaptureFramePool::Recreate", hr),
           false};
     }
@@ -808,8 +832,7 @@ WgcBackend::Impl::process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured) {
 
     // If the target grew beyond the acquired surface, discard this clipped
     // frame and wait for the next frame from the resized pool.
-    if (content.Width > static_cast<INT32>(desc.Width) ||
-        content.Height > static_cast<INT32>(desc.Height)) {
+    if (grew_beyond_surface) {
       return PollResult{PollStatus::NoFrame, std::nullopt, {}, false};
     }
   }

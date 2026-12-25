@@ -38,7 +38,7 @@ namespace dcapture::macos::detail {
         constexpr NSInteger kSckQueueDepth = 6;
         // Reserve at least 1 surface for ScreenCaptureKit to avoid stalling the compositor pool.
         constexpr int kMaxOutstandingGpuFrames = 5;
-        constexpr Duration kResizeCheckInterval = std::chrono::milliseconds{500};
+        constexpr Duration kResizeCheckInterval = std::chrono::milliseconds{250};
         constexpr size_t kMaxCpuPoolBuffers = 6;
         constexpr size_t kMaxDeferredLogs = 8;
         constexpr FrameSize kDefaultFallbackSize{1920, 1080};

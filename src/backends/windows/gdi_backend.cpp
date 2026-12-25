@@ -391,8 +391,8 @@ PollResult GdiBackend::Impl::poll_window() {
   }
 
   if (!ensure_dib(screen_dc.dc, win_w, win_h)) {
-    return PollResult{PollStatus::Failed, std::nullopt,
-                      "failed to create GDI DIB section for window", false};
+    return PollResult{PollStatus::NoFrame, std::nullopt,
+                      "transient GDI DIB resize failure", false};
   }
 
   const int full_stride_int = win_w * 4;

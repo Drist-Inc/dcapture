@@ -17,10 +17,10 @@ Standalone, cross-platform C++23 library for low-latency desktop screen and wind
   - **Backend wait contract**: custom `CaptureBackend` implementations overriding `wait_for_frame(deadline)` must retain pre-wait `wake()` signals (for example, via a generation counter or auto-reset event) so control updates and `stop()` never block for a full polling interval.
 - **Zero-sleep unit tests & formal Z3 proofs**: `tests/formal/verify_dcapture_z3.py` verifies mathematical and 64-bit finite-width models of geometry fitting, NV12 even-dimension rounding, BGRA byte-size equivalence, unrolled slot-pool cursor scanning, pacer non-starvation/catch-up bounds, and hold/demand/heartbeat safety and liveness, paired with targeted mutant refutations.
 - **Cross-platform Virtual Camera sink (`dcapture/virtual_camera.hpp`)**:
-  - Pure C++23 `dcapture::VirtualCameraSink` with zero Qt or extra runtime link dependencies, supporting `BGRA32`, `BGR24`, `YUYV422`, `NV12`, and `I420` inputs (plus automatic nearest-neighbor resizing and `CapturedFrame` CPU convenience submission).
+  - Pure C++23 `dcapture::VirtualCameraSink` with zero Qt or extra runtime link dependencies, supporting `BGRA32`, `BGR24`, `YUYV422`, `NV12`, and `I420` inputs (plus nearest-neighbor resizing, optional `keep_aspect` letterbox/pillarbox fitting, and `CapturedFrame` CPU convenience submission).
   - **Linux**: discovers and streams `YUYV422` to `v4l2loopback` (`/dev/video0..63`) via a non-blocking latest-frame-wins background writer thread.
   - **Windows**: publishes bottom-up `BGR24` frames to shared memory (`Local\DCaptureVirtualCamFrame_v1`) with an ABI-pinned 64-byte seqlock header for the optional DirectShow COM filter (`extras/vcam_win/`, enabled via `-DDCAPTURE_BUILD_VCAM_WIN=ON`).
-  - **macOS**: publishes top-down `BGRA32` frames to POSIX shared memory (`/dcapture_vcam_v1`) for the CoreMediaIO Camera Extension template (`extras/vcam_macos/`).
+  - **macOS**: publishes frames directly via a built-in Syphon server (`IOSurface`-backed, OBS Studio Syphon Client compatible, enabled by default via `VirtualCameraConfig::enable_syphon`) alongside top-down `BGRA32` POSIX shared memory (`/dcapture_vcam_v1`) for the CoreMediaIO Camera Extension template (`extras/vcam_macos/`).
 
 ## Building & Installing
 
@@ -102,3 +102,5 @@ int main() {
 ## License
 
 [MIT](LICENSE)
+
+The vendored macOS Syphon IPC core under `third_party/syphon/` is licensed under the BSD 3-Clause License ([licenses/Syphon-BSD.txt](licenses/Syphon-BSD.txt)).

@@ -42,6 +42,9 @@ namespace dcapture {
         uint32_t fps_den = 1;
         std::string label = "DCapture Virtual Cam";
         std::string shm_name;
+        bool keep_aspect = false;
+        bool enable_syphon = true;
+        std::string syphon_name;
     };
 
     // ABI-pinned 64-byte shared memory header consumed by Windows DirectShow and
@@ -210,6 +213,8 @@ namespace dcapture {
         [[nodiscard]] std::string active_device_label() const;
         [[nodiscard]] uint64_t frames_submitted() const noexcept;
         [[nodiscard]] uint64_t frames_delivered() const noexcept;
+        [[nodiscard]] bool is_syphon_active() const noexcept;
+        [[nodiscard]] uint64_t syphon_frames_published() const noexcept;
         [[nodiscard]] std::string last_error() const;
 
         bool submit_frame(const uint8_t* data,

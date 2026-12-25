@@ -1,5 +1,7 @@
 #include "dcapture/virtual_camera.hpp"
 
+#include "virtual_camera_fit.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -34,6 +36,9 @@
 #    include <sys/mman.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
+#    if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+#        include "backends/macos/syphon_sink.hpp"
+#    endif
 #endif
 
 namespace dcapture {
@@ -185,6 +190,67 @@ namespace dcapture {
             return valid_plane_bytes(y_stride, src_width, src_height)
                 && valid_plane_bytes(u_stride, chroma_w, chroma_h)
                 && valid_plane_bytes(v_stride, chroma_w, chroma_h);
+        }
+
+        [[nodiscard]] constexpr bool validate_packed_src(const uint8_t* src,
+                                                         uint32_t src_stride,
+                                                         uint32_t src_width,
+                                                         uint32_t src_height,
+                                                         VirtualCameraPixelFormat src_fmt) noexcept {
+            if (!src || !valid_dims(src_width, src_height))
+                return false;
+            switch (src_fmt) {
+                case VirtualCameraPixelFormat::Bgra32:
+                    return valid_plane_bytes(src_stride, src_width * 4u, src_height);
+                case VirtualCameraPixelFormat::Bgr24:
+                    return valid_plane_bytes(src_stride, src_width * 3u, src_height);
+                case VirtualCameraPixelFormat::Yuyv422:
+                    return valid_yuyv_dims(src_width, src_height) && valid_plane_bytes(src_stride, src_width * 2u, src_height);
+                case VirtualCameraPixelFormat::Nv12: {
+                    size_t uv_offset = 0;
+                    return checked_packed_nv12_offsets(src_stride, src_width, src_height, uv_offset);
+                }
+                case VirtualCameraPixelFormat::I420: {
+                    uint32_t uv_stride = 0;
+                    size_t u_offset = 0;
+                    size_t v_offset = 0;
+                    return checked_packed_i420_offsets(src_stride, src_width, src_height, uv_stride, u_offset, v_offset);
+                }
+            }
+            return false;
+        }
+
+        void fill_black_yuyv422(uint8_t* dst, uint32_t dst_stride, uint32_t dst_width, uint32_t dst_height) noexcept {
+            for (uint32_t y = 0; y < dst_height; ++y) {
+                uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
+                for (uint32_t x = 0; x < dst_width; x += 2) {
+                    uint8_t* out = row + static_cast<size_t>(x) * 2u;
+                    out[0] = 16u;
+                    out[1] = 128u;
+                    out[2] = 16u;
+                    out[3] = 128u;
+                }
+            }
+        }
+
+        void fill_black_bgr24(uint8_t* dst, uint32_t dst_stride, uint32_t dst_width, uint32_t dst_height) noexcept {
+            const size_t row_bytes = static_cast<size_t>(dst_width) * 3u;
+            for (uint32_t y = 0; y < dst_height; ++y) {
+                std::memset(dst + static_cast<size_t>(y) * dst_stride, 0, row_bytes);
+            }
+        }
+
+        void fill_black_bgra32(uint8_t* dst, uint32_t dst_stride, uint32_t dst_width, uint32_t dst_height) noexcept {
+            for (uint32_t y = 0; y < dst_height; ++y) {
+                uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
+                for (uint32_t x = 0; x < dst_width; ++x) {
+                    uint8_t* px = row + static_cast<size_t>(x) * 4u;
+                    px[0] = 0u;
+                    px[1] = 0u;
+                    px[2] = 0u;
+                    px[3] = 255u;
+                }
+            }
         }
 
         template <uint32_t SrcBpp>
@@ -904,6 +970,415 @@ namespace dcapture {
         return false;
     }
 
+    namespace detail {
+
+        AspectFitRect compute_aspect_fit_rect(uint32_t src_width,
+                                              uint32_t src_height,
+                                              uint32_t dst_width,
+                                              uint32_t dst_height,
+                                              bool keep_aspect,
+                                              bool align_x_even) noexcept {
+            AspectFitRect full{0, 0, dst_width, dst_height};
+            if (!keep_aspect || !valid_dims(src_width, src_height) || !valid_dims(dst_width, dst_height))
+                return full;
+
+            // Compare src_aspect (src_width / src_height) and dst_aspect (dst_width / dst_height)
+            // using exact 64-bit cross-multiplication. Only letterbox/pillarbox when the aspect
+            // ratios differ by more than 3% (hi / lo > 1.03).
+            const uint64_t lhs = static_cast<uint64_t>(src_width) * dst_height;
+            const uint64_t rhs = static_cast<uint64_t>(dst_width) * src_height;
+            const uint64_t hi = std::max(lhs, rhs);
+            const uint64_t lo = std::min(lhs, rhs);
+            if (100u * (hi - lo) <= 3u * lo)
+                return full;
+
+            if (lhs > rhs) {
+                // Source is wider than destination: letterbox (black bars top and bottom).
+                const uint64_t scaled_h = (static_cast<uint64_t>(dst_width) * src_height + (src_width / 2u)) / src_width;
+                const uint32_t fit_h = static_cast<uint32_t>(std::clamp<uint64_t>(scaled_h, 1u, dst_height));
+                const uint32_t oy = (dst_height - fit_h) / 2u;
+                return AspectFitRect{0, oy, dst_width, fit_h};
+            }
+
+            // Source is taller than destination: pillarbox (black bars left and right).
+            const uint64_t scaled_w = (static_cast<uint64_t>(dst_height) * src_width + (src_height / 2u)) / src_height;
+            if (align_x_even) {
+                const uint32_t max_even_w = dst_width & ~1u;
+                if (max_even_w < 2u)
+                    return full;
+                const uint64_t rounded_even = (scaled_w + 1u) & ~uint64_t{1u};
+                const uint32_t fit_w = static_cast<uint32_t>(std::clamp<uint64_t>(rounded_even, 2u, max_even_w));
+                const uint32_t ox = ((dst_width - fit_w) / 2u) & ~1u;
+                return AspectFitRect{ox, 0, fit_w, dst_height};
+            }
+
+            const uint32_t fit_w = static_cast<uint32_t>(std::clamp<uint64_t>(scaled_w, 1u, dst_width));
+            const uint32_t ox = (dst_width - fit_w) / 2u;
+            return AspectFitRect{ox, 0, fit_w, dst_height};
+        }
+
+        bool convert_to_yuyv422_ex(const uint8_t* src,
+                                   uint32_t src_stride,
+                                   uint32_t src_width,
+                                   uint32_t src_height,
+                                   VirtualCameraPixelFormat src_fmt,
+                                   uint8_t* dst,
+                                   uint32_t dst_stride,
+                                   uint32_t dst_width,
+                                   uint32_t dst_height,
+                                   bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_to_yuyv422(src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_yuyv_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 2u, dst_height))
+                return false;
+            if (!validate_packed_src(src, src_stride, src_width, src_height, src_fmt))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, true);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_to_yuyv422(src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_yuyv422(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 2u;
+            return convert_to_yuyv422(src, src_stride, src_width, src_height, src_fmt, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_nv12_to_yuyv422_ex(const uint8_t* y_plane,
+                                        uint32_t y_stride,
+                                        const uint8_t* uv_plane,
+                                        uint32_t uv_stride,
+                                        uint32_t src_width,
+                                        uint32_t src_height,
+                                        uint8_t* dst,
+                                        uint32_t dst_stride,
+                                        uint32_t dst_width,
+                                        uint32_t dst_height,
+                                        bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_nv12_to_yuyv422(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_yuyv_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 2u, dst_height))
+                return false;
+            if (!validate_nv12_src(y_plane, y_stride, uv_plane, uv_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, true);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_nv12_to_yuyv422(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_yuyv422(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 2u;
+            return convert_nv12_to_yuyv422(
+                y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_i420_to_yuyv422_ex(const uint8_t* y_plane,
+                                        uint32_t y_stride,
+                                        const uint8_t* u_plane,
+                                        uint32_t u_stride,
+                                        const uint8_t* v_plane,
+                                        uint32_t v_stride,
+                                        uint32_t src_width,
+                                        uint32_t src_height,
+                                        uint8_t* dst,
+                                        uint32_t dst_stride,
+                                        uint32_t dst_width,
+                                        uint32_t dst_height,
+                                        bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_i420_to_yuyv422(y_plane,
+                                               y_stride,
+                                               u_plane,
+                                               u_stride,
+                                               v_plane,
+                                               v_stride,
+                                               src_width,
+                                               src_height,
+                                               dst,
+                                               dst_stride,
+                                               dst_width,
+                                               dst_height);
+            }
+            if (!dst || !valid_yuyv_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 2u, dst_height))
+                return false;
+            if (!validate_i420_src(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, true);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_i420_to_yuyv422(y_plane,
+                                               y_stride,
+                                               u_plane,
+                                               u_stride,
+                                               v_plane,
+                                               v_stride,
+                                               src_width,
+                                               src_height,
+                                               dst,
+                                               dst_stride,
+                                               dst_width,
+                                               dst_height);
+            }
+            fill_black_yuyv422(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 2u;
+            return convert_i420_to_yuyv422(y_plane,
+                                           y_stride,
+                                           u_plane,
+                                           u_stride,
+                                           v_plane,
+                                           v_stride,
+                                           src_width,
+                                           src_height,
+                                           sub_dst,
+                                           dst_stride,
+                                           r.width,
+                                           r.height);
+        }
+
+        bool convert_to_bgr24_bottom_up_ex(const uint8_t* src,
+                                           uint32_t src_stride,
+                                           uint32_t src_width,
+                                           uint32_t src_height,
+                                           VirtualCameraPixelFormat src_fmt,
+                                           uint8_t* dst,
+                                           uint32_t dst_stride,
+                                           uint32_t dst_width,
+                                           uint32_t dst_height,
+                                           bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_to_bgr24_bottom_up(
+                    src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 3u, dst_height))
+                return false;
+            if (!validate_packed_src(src, src_stride, src_width, src_height, src_fmt))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_to_bgr24_bottom_up(
+                    src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_bgr24(dst, dst_stride, dst_width, dst_height);
+            const uint32_t bu_y = dst_height - r.y - r.height;
+            uint8_t* sub_dst = dst + static_cast<size_t>(bu_y) * dst_stride + static_cast<size_t>(r.x) * 3u;
+            return convert_to_bgr24_bottom_up(
+                src, src_stride, src_width, src_height, src_fmt, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_nv12_to_bgr24_bottom_up_ex(const uint8_t* y_plane,
+                                                uint32_t y_stride,
+                                                const uint8_t* uv_plane,
+                                                uint32_t uv_stride,
+                                                uint32_t src_width,
+                                                uint32_t src_height,
+                                                uint8_t* dst,
+                                                uint32_t dst_stride,
+                                                uint32_t dst_width,
+                                                uint32_t dst_height,
+                                                bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_nv12_to_bgr24_bottom_up(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 3u, dst_height))
+                return false;
+            if (!validate_nv12_src(y_plane, y_stride, uv_plane, uv_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_nv12_to_bgr24_bottom_up(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_bgr24(dst, dst_stride, dst_width, dst_height);
+            const uint32_t bu_y = dst_height - r.y - r.height;
+            uint8_t* sub_dst = dst + static_cast<size_t>(bu_y) * dst_stride + static_cast<size_t>(r.x) * 3u;
+            return convert_nv12_to_bgr24_bottom_up(
+                y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_i420_to_bgr24_bottom_up_ex(const uint8_t* y_plane,
+                                                uint32_t y_stride,
+                                                const uint8_t* u_plane,
+                                                uint32_t u_stride,
+                                                const uint8_t* v_plane,
+                                                uint32_t v_stride,
+                                                uint32_t src_width,
+                                                uint32_t src_height,
+                                                uint8_t* dst,
+                                                uint32_t dst_stride,
+                                                uint32_t dst_width,
+                                                uint32_t dst_height,
+                                                bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_i420_to_bgr24_bottom_up(y_plane,
+                                                       y_stride,
+                                                       u_plane,
+                                                       u_stride,
+                                                       v_plane,
+                                                       v_stride,
+                                                       src_width,
+                                                       src_height,
+                                                       dst,
+                                                       dst_stride,
+                                                       dst_width,
+                                                       dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 3u, dst_height))
+                return false;
+            if (!validate_i420_src(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_i420_to_bgr24_bottom_up(y_plane,
+                                                       y_stride,
+                                                       u_plane,
+                                                       u_stride,
+                                                       v_plane,
+                                                       v_stride,
+                                                       src_width,
+                                                       src_height,
+                                                       dst,
+                                                       dst_stride,
+                                                       dst_width,
+                                                       dst_height);
+            }
+            fill_black_bgr24(dst, dst_stride, dst_width, dst_height);
+            const uint32_t bu_y = dst_height - r.y - r.height;
+            uint8_t* sub_dst = dst + static_cast<size_t>(bu_y) * dst_stride + static_cast<size_t>(r.x) * 3u;
+            return convert_i420_to_bgr24_bottom_up(y_plane,
+                                                   y_stride,
+                                                   u_plane,
+                                                   u_stride,
+                                                   v_plane,
+                                                   v_stride,
+                                                   src_width,
+                                                   src_height,
+                                                   sub_dst,
+                                                   dst_stride,
+                                                   r.width,
+                                                   r.height);
+        }
+
+        bool convert_to_bgra32_ex(const uint8_t* src,
+                                  uint32_t src_stride,
+                                  uint32_t src_width,
+                                  uint32_t src_height,
+                                  VirtualCameraPixelFormat src_fmt,
+                                  uint8_t* dst,
+                                  uint32_t dst_stride,
+                                  uint32_t dst_width,
+                                  uint32_t dst_height,
+                                  bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_to_bgra32(src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 4u, dst_height))
+                return false;
+            if (!validate_packed_src(src, src_stride, src_width, src_height, src_fmt))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_to_bgra32(src, src_stride, src_width, src_height, src_fmt, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_bgra32(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 4u;
+            return convert_to_bgra32(src, src_stride, src_width, src_height, src_fmt, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_nv12_to_bgra32_ex(const uint8_t* y_plane,
+                                       uint32_t y_stride,
+                                       const uint8_t* uv_plane,
+                                       uint32_t uv_stride,
+                                       uint32_t src_width,
+                                       uint32_t src_height,
+                                       uint8_t* dst,
+                                       uint32_t dst_stride,
+                                       uint32_t dst_width,
+                                       uint32_t dst_height,
+                                       bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_nv12_to_bgra32(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 4u, dst_height))
+                return false;
+            if (!validate_nv12_src(y_plane, y_stride, uv_plane, uv_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_nv12_to_bgra32(
+                    y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, dst, dst_stride, dst_width, dst_height);
+            }
+            fill_black_bgra32(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 4u;
+            return convert_nv12_to_bgra32(
+                y_plane, y_stride, uv_plane, uv_stride, src_width, src_height, sub_dst, dst_stride, r.width, r.height);
+        }
+
+        bool convert_i420_to_bgra32_ex(const uint8_t* y_plane,
+                                       uint32_t y_stride,
+                                       const uint8_t* u_plane,
+                                       uint32_t u_stride,
+                                       const uint8_t* v_plane,
+                                       uint32_t v_stride,
+                                       uint32_t src_width,
+                                       uint32_t src_height,
+                                       uint8_t* dst,
+                                       uint32_t dst_stride,
+                                       uint32_t dst_width,
+                                       uint32_t dst_height,
+                                       bool keep_aspect) noexcept {
+            if (!keep_aspect) {
+                return convert_i420_to_bgra32(y_plane,
+                                              y_stride,
+                                              u_plane,
+                                              u_stride,
+                                              v_plane,
+                                              v_stride,
+                                              src_width,
+                                              src_height,
+                                              dst,
+                                              dst_stride,
+                                              dst_width,
+                                              dst_height);
+            }
+            if (!dst || !valid_dims(dst_width, dst_height) || !valid_plane_bytes(dst_stride, dst_width * 4u, dst_height))
+                return false;
+            if (!validate_i420_src(y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, src_width, src_height))
+                return false;
+            const AspectFitRect r = compute_aspect_fit_rect(src_width, src_height, dst_width, dst_height, true, false);
+            if (r.is_full(dst_width, dst_height)) {
+                return convert_i420_to_bgra32(y_plane,
+                                              y_stride,
+                                              u_plane,
+                                              u_stride,
+                                              v_plane,
+                                              v_stride,
+                                              src_width,
+                                              src_height,
+                                              dst,
+                                              dst_stride,
+                                              dst_width,
+                                              dst_height);
+            }
+            fill_black_bgra32(dst, dst_stride, dst_width, dst_height);
+            uint8_t* sub_dst = dst + static_cast<size_t>(r.y) * dst_stride + static_cast<size_t>(r.x) * 4u;
+            return convert_i420_to_bgra32(y_plane,
+                                          y_stride,
+                                          u_plane,
+                                          u_stride,
+                                          v_plane,
+                                          v_stride,
+                                          src_width,
+                                          src_height,
+                                          sub_dst,
+                                          dst_stride,
+                                          r.width,
+                                          r.height);
+        }
+
+    } // namespace detail
+
     // -------------------------------------------------------------------------
     // Platform-specific VirtualCameraSink::Impl
     // -------------------------------------------------------------------------
@@ -925,6 +1400,7 @@ namespace dcapture {
         uint32_t out_height = 0;
         uint32_t out_stride = 0;
         size_t frame_bytes = 0;
+        bool keep_aspect = false;
         std::string active_label;
         std::string last_error_msg;
 
@@ -967,6 +1443,7 @@ namespace dcapture {
             out_height = 0;
             out_stride = 0;
             frame_bytes = 0;
+            keep_aspect = false;
         }
 
         void close() {
@@ -1147,6 +1624,7 @@ namespace dcapture {
             out_height = negotiated_h;
             out_stride = negotiated_stride;
             frame_bytes = total_bytes;
+            keep_aspect = cfg.keep_aspect;
             producer_buf.assign(total_bytes, 0);
             pending_buf.assign(total_bytes, 0);
             writer_buf.assign(total_bytes, 0);
@@ -1171,7 +1649,7 @@ namespace dcapture {
             std::lock_guard<std::mutex> lock(submit_mutex);
             if (!open_.load(std::memory_order_acquire))
                 return false;
-            if (!convert_fn(producer_buf.data(), out_stride, out_width, out_height))
+            if (!convert_fn(producer_buf.data(), out_stride, out_width, out_height, keep_aspect))
                 return false;
             {
                 std::lock_guard<std::mutex> qlock(queue_mutex);
@@ -1258,6 +1736,7 @@ namespace dcapture {
         uint32_t out_height = 0;
         uint32_t out_stride = 0;
         uint64_t seq = 0;
+        bool keep_aspect = false;
         std::string active_label;
         std::string last_error_msg;
 
@@ -1289,6 +1768,7 @@ namespace dcapture {
             out_height = 0;
             out_stride = 0;
             seq = 0;
+            keep_aspect = false;
             {
                 std::lock_guard<std::mutex> llock(label_mutex);
                 active_label.clear();
@@ -1378,6 +1858,7 @@ namespace dcapture {
             out_height = cfg.height;
             out_stride = stride;
             seq = 0;
+            keep_aspect = cfg.keep_aspect;
             frames_submitted_.store(0, std::memory_order_relaxed);
             frames_delivered_.store(0, std::memory_order_relaxed);
             {
@@ -1406,7 +1887,7 @@ namespace dcapture {
             seq_ref.store(odd_seq, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
-            const bool ok = convert_fn(payload, out_stride, out_width, out_height);
+            const bool ok = convert_fn(payload, out_stride, out_width, out_height, keep_aspect);
             if (!ok) {
                 seq_ref.store(seq, std::memory_order_release);
                 return false;
@@ -1476,6 +1957,8 @@ namespace dcapture {
         std::atomic<bool> open_{false};
         std::atomic<uint64_t> frames_submitted_{0};
         std::atomic<uint64_t> frames_delivered_{0};
+        std::atomic<bool> syphon_active_{false};
+        std::atomic<uint64_t> syphon_frames_published_{0};
 
         std::mutex submit_mutex;
         mutable std::mutex label_mutex;
@@ -1487,9 +1970,13 @@ namespace dcapture {
         uint32_t out_height = 0;
         uint32_t out_stride = 0;
         uint64_t seq = 0;
+        bool keep_aspect = false;
         std::string shm_name;
         std::string active_label;
         std::string last_error_msg;
+#if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+        std::unique_ptr<detail::MacSyphonSink> syphon_sink;
+#endif
 
         ~Impl() { close(); }
 
@@ -1503,6 +1990,13 @@ namespace dcapture {
 
         void close_locked() {
             open_.store(false, std::memory_order_release);
+            syphon_active_.store(false, std::memory_order_release);
+#if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+            if (syphon_sink) {
+                syphon_sink->stop();
+                syphon_sink.reset();
+            }
+#endif
             if (mapped_view && mapped_view != MAP_FAILED) {
                 auto* hdr = reinterpret_cast<VirtualCameraSharedHeader*>(mapped_view);
                 std::atomic_ref<uint32_t>(hdr->active).store(0u, std::memory_order_release);
@@ -1523,6 +2017,7 @@ namespace dcapture {
             out_height = 0;
             out_stride = 0;
             seq = 0;
+            keep_aspect = false;
             {
                 std::lock_guard<std::mutex> llock(label_mutex);
                 active_label.clear();
@@ -1615,12 +2110,28 @@ namespace dcapture {
             out_height = cfg.height;
             out_stride = stride;
             seq = 0;
+            keep_aspect = cfg.keep_aspect;
             shm_name = std::move(name);
             frames_submitted_.store(0, std::memory_order_relaxed);
             frames_delivered_.store(0, std::memory_order_relaxed);
+            syphon_active_.store(false, std::memory_order_release);
+            syphon_frames_published_.store(0, std::memory_order_relaxed);
+
+            std::string label = cfg.label.empty() ? "DCapture Virtual Cam" : cfg.label;
+#if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+            if (cfg.enable_syphon) {
+                const std::string desired_name = !cfg.syphon_name.empty() ? cfg.syphon_name : label;
+                auto sink = std::make_unique<detail::MacSyphonSink>();
+                if (sink->start(desired_name, nullptr)) {
+                    syphon_sink = std::move(sink);
+                    syphon_active_.store(true, std::memory_order_release);
+                    label = desired_name + " (Syphon)";
+                }
+            }
+#endif
             {
                 std::lock_guard<std::mutex> llock(label_mutex);
-                active_label = cfg.label.empty() ? "DCapture Virtual Cam" : cfg.label;
+                active_label = std::move(label);
                 last_error_msg.clear();
             }
             open_.store(true, std::memory_order_release);
@@ -1643,7 +2154,7 @@ namespace dcapture {
             seq_ref.store(odd_seq, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
-            const bool ok = convert_fn(payload, out_stride, out_width, out_height);
+            const bool ok = convert_fn(payload, out_stride, out_width, out_height, keep_aspect);
             if (!ok) {
                 seq_ref.store(seq, std::memory_order_release);
                 return false;
@@ -1652,6 +2163,14 @@ namespace dcapture {
             std::atomic_ref<uint64_t>(hdr->timestamp_ns).store(timestamp_ns, std::memory_order_relaxed);
             seq = odd_seq + 1u;
             seq_ref.store(seq, std::memory_order_release);
+
+#if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+            if (syphon_sink && syphon_sink->is_running()) {
+                if (syphon_sink->publish_bgra32(payload, out_stride, out_width, out_height)) {
+                    syphon_frames_published_.store(syphon_sink->frames_published(), std::memory_order_relaxed);
+                }
+            }
+#endif
 
             frames_submitted_.fetch_add(1, std::memory_order_relaxed);
             frames_delivered_.fetch_add(1, std::memory_order_relaxed);
@@ -1677,13 +2196,20 @@ namespace dcapture {
     std::vector<VirtualCameraDevice> VirtualCameraSink::enumerate_devices() {
         VirtualCameraDevice dev;
         dev.id = std::string(kDefaultMacosVirtualCameraShmName);
+#if defined(DCAPTURE_HAVE_SYPHON) && DCAPTURE_HAVE_SYPHON
+        dev.label = "DCapture Virtual Cam (Syphon)";
+        dev.ready = true;
+#else
         dev.label = "DCapture Virtual Cam";
         dev.ready = is_system_driver_installed();
+#endif
         return {std::move(dev)};
     }
 
     std::string VirtualCameraSink::setup_hint() {
-        return "Install and enable the DCapture CoreMediaIO Camera Extension (see extras/vcam_macos/README.md)";
+        return "Streams directly via built-in macOS Syphon (add a Syphon Client source in OBS Studio), "
+               "and also publishes BGRA32 frames to POSIX shared memory (/dcapture_vcam_v1) for the "
+               "CoreMediaIO Camera Extension (see extras/vcam_macos/README.md)";
     }
 
 #else
@@ -1761,6 +2287,22 @@ namespace dcapture {
         return impl_ ? impl_->frames_delivered_.load(std::memory_order_relaxed) : 0;
     }
 
+    bool VirtualCameraSink::is_syphon_active() const noexcept {
+#if defined(__APPLE__)
+        return impl_ ? impl_->syphon_active_.load(std::memory_order_acquire) : false;
+#else
+        return false;
+#endif
+    }
+
+    uint64_t VirtualCameraSink::syphon_frames_published() const noexcept {
+#if defined(__APPLE__)
+        return impl_ ? impl_->syphon_frames_published_.load(std::memory_order_relaxed) : 0;
+#else
+        return 0;
+#endif
+    }
+
     std::string VirtualCameraSink::last_error() const {
         if (!impl_)
             return {};
@@ -1786,18 +2328,22 @@ namespace dcapture {
             return false;
 #if defined(__linux__) && !defined(__ANDROID__)
         (void) timestamp_ns;
-        return impl_->submit_common([&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-            return convert_to_yuyv422(data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h);
-        });
+        return impl_->submit_common(
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_to_yuyv422_ex(data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h, keep_aspect);
+            });
 #elif defined(_WIN32)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_to_bgr24_bottom_up(data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_to_bgr24_bottom_up_ex(
+                    data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h, keep_aspect);
             });
 #elif defined(__APPLE__)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_to_bgra32(data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_to_bgra32_ex(data, stride, width, height, fmt, dst, dst_stride, dst_w, dst_h, keep_aspect);
             });
 #else
         (void) data;
@@ -1821,20 +2367,24 @@ namespace dcapture {
             return false;
 #if defined(__linux__) && !defined(__ANDROID__)
         (void) timestamp_ns;
-        return impl_->submit_common([&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-            return convert_nv12_to_yuyv422(y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h);
-        });
+        return impl_->submit_common(
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_nv12_to_yuyv422_ex(
+                    y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h, keep_aspect);
+            });
 #elif defined(_WIN32)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_nv12_to_bgr24_bottom_up(
-                    y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_nv12_to_bgr24_bottom_up_ex(
+                    y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h, keep_aspect);
             });
 #elif defined(__APPLE__)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_nv12_to_bgra32(
-                    y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_nv12_to_bgra32_ex(
+                    y_plane, y_stride, uv_plane, uv_stride, width, height, dst, dst_stride, dst_w, dst_h, keep_aspect);
             });
 #else
         (void) y_plane;
@@ -1861,21 +2411,57 @@ namespace dcapture {
             return false;
 #if defined(__linux__) && !defined(__ANDROID__)
         (void) timestamp_ns;
-        return impl_->submit_common([&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-            return convert_i420_to_yuyv422(
-                y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, dst, dst_stride, dst_w, dst_h);
-        });
+        return impl_->submit_common(
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_i420_to_yuyv422_ex(y_plane,
+                                                          y_stride,
+                                                          u_plane,
+                                                          u_stride,
+                                                          v_plane,
+                                                          v_stride,
+                                                          width,
+                                                          height,
+                                                          dst,
+                                                          dst_stride,
+                                                          dst_w,
+                                                          dst_h,
+                                                          keep_aspect);
+            });
 #elif defined(_WIN32)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_i420_to_bgr24_bottom_up(
-                    y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_i420_to_bgr24_bottom_up_ex(y_plane,
+                                                                  y_stride,
+                                                                  u_plane,
+                                                                  u_stride,
+                                                                  v_plane,
+                                                                  v_stride,
+                                                                  width,
+                                                                  height,
+                                                                  dst,
+                                                                  dst_stride,
+                                                                  dst_w,
+                                                                  dst_h,
+                                                                  keep_aspect);
             });
 #elif defined(__APPLE__)
         return impl_->submit_common(
-            timestamp_ns, [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h) noexcept {
-                return convert_i420_to_bgra32(
-                    y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, width, height, dst, dst_stride, dst_w, dst_h);
+            timestamp_ns,
+            [&](uint8_t* dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h, bool keep_aspect) noexcept {
+                return detail::convert_i420_to_bgra32_ex(y_plane,
+                                                         y_stride,
+                                                         u_plane,
+                                                         u_stride,
+                                                         v_plane,
+                                                         v_stride,
+                                                         width,
+                                                         height,
+                                                         dst,
+                                                         dst_stride,
+                                                         dst_w,
+                                                         dst_h,
+                                                         keep_aspect);
             });
 #else
         (void) y_plane;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dcapture VERSION 0.2.0 LANGUAGES CXX)
+project(dcapture VERSION 0.3.0 LANGUAGES CXX C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -49,12 +49,52 @@ if(DCAPTURE_ENABLE_PLATFORM_BACKENDS)
             src/backends/windows/platform_windows.cpp
         )
     elseif(APPLE)
-        enable_language(OBJCXX)
+        enable_language(OBJC OBJCXX)
+        add_library(dcapture_syphon_core OBJECT
+            third_party/syphon/SyphonPrivate.h
+            third_party/syphon/SyphonPrivate.m
+            third_party/syphon/SyphonDispatch.h
+            third_party/syphon/SyphonDispatch.c
+            third_party/syphon/SyphonMessageQueue.h
+            third_party/syphon/SyphonMessageQueue.m
+            third_party/syphon/SyphonMessageReceiver.h
+            third_party/syphon/SyphonMessageReceiver.m
+            third_party/syphon/SyphonMessageSender.h
+            third_party/syphon/SyphonMessageSender.m
+            third_party/syphon/SyphonCFMessageReceiver.h
+            third_party/syphon/SyphonCFMessageReceiver.m
+            third_party/syphon/SyphonCFMessageSender.h
+            third_party/syphon/SyphonCFMessageSender.m
+            third_party/syphon/SyphonMessaging.h
+            third_party/syphon/SyphonMessaging.m
+            third_party/syphon/SyphonServerConnectionManager.h
+            third_party/syphon/SyphonServerConnectionManager.m
+            third_party/syphon/SyphonServerBase.h
+            third_party/syphon/SyphonServerBase.m
+            third_party/syphon/SyphonSubclassing.h
+        )
+        target_include_directories(dcapture_syphon_core PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/syphon"
+        )
+        target_compile_options(dcapture_syphon_core PRIVATE
+            -Wno-deprecated-declarations
+            -Wno-unused-parameter
+            -include "${CMAKE_CURRENT_SOURCE_DIR}/third_party/syphon/SyphonPrefix.h"
+            $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>
+        )
+        if(DCAPTURE_ENABLE_SANITIZERS)
+            target_compile_options(dcapture_syphon_core PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        elseif(DCAPTURE_ENABLE_TSAN)
+            target_compile_options(dcapture_syphon_core PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
+        endif()
+
         list(APPEND DCAPTURE_SOURCES
             src/backends/macos/sck_backend.mm
             src/backends/macos/sck_picker.mm
+            src/backends/macos/syphon_sink.mm
             src/backends/macos/waiter_mac.mm
             src/backends/macos/platform_macos.mm
+            $<TARGET_OBJECTS:dcapture_syphon_core>
         )
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND DCAPTURE_SOURCES
@@ -230,12 +270,19 @@ if(DCAPTURE_ENABLE_PLATFORM_BACKENDS)
             windowsapp
         )
     elseif(APPLE)
+        target_include_directories(dcapture SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/syphon")
+        target_compile_definitions(dcapture PRIVATE DCAPTURE_HAVE_SYPHON=1)
+        set_source_files_properties(src/backends/macos/syphon_sink.mm PROPERTIES
+            COMPILE_OPTIONS "-fobjc-arc"
+        )
         target_link_libraries(dcapture PRIVATE
+            "-framework Cocoa"
             "-framework CoreFoundation"
             "-framework CoreGraphics"
             "-framework CoreMedia"
             "-framework CoreVideo"
             "-framework Foundation"
+            "-framework IOSurface"
             "-weak_framework ScreenCaptureKit"
         )
     endif()
@@ -367,6 +414,7 @@ if(DCAPTURE_BUILD_TESTS)
     endforeach()
 
     target_include_directories(test_bgra PRIVATE src)
+    target_include_directories(virtual_camera_test PRIVATE src)
     add_executable(bench_bgra EXCLUDE_FROM_ALL tests/bench_bgra.cpp)
     target_include_directories(bench_bgra PRIVATE src)
     target_link_libraries(bench_bgra PRIVATE dcapture::dcapture)

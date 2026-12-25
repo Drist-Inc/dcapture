@@ -260,6 +260,7 @@ namespace dcapture::linux_detail {
         constexpr int kDefaultStreamBuffers = 8;
         constexpr int kMinStreamBuffers = 2;
         constexpr int kMaxStreamBuffers = 16;
+        constexpr uint32_t kMaxStreamRecoveryAttempts = 6;
 
         struct PipeWireLib {
             decltype(&::pw_init) init = nullptr;
@@ -605,6 +606,8 @@ namespace dcapture::linux_detail {
                                        std::memory_order_release);
                 fallback_pending_.store(false, std::memory_order_release);
                 fallback_recreated_.store(false, std::memory_order_release);
+                reconnect_pending_.store(false, std::memory_order_release);
+                stream_recovery_attempts_.store(0, std::memory_order_release);
                 recreating_stream_.store(false, std::memory_order_release);
                 gpu_active_.store(false, std::memory_order_release);
                 fell_back_to_cpu_.store(false, std::memory_order_release);
@@ -724,15 +727,17 @@ namespace dcapture::linux_detail {
                     stream_ended_.store(true, std::memory_order_release);
                 }
 
-                // Enforce bounded SHM fallback negotiation deadline (H12).
-                if (fallback_pending_.load(std::memory_order_acquire)) {
+                // Enforce bounded SHM fallback / resize stream-recovery deadline (H12).
+                if (fallback_pending_.load(std::memory_order_acquire) ||
+                    reconnect_pending_.load(std::memory_order_acquire)) {
                     TimePoint deadline{};
                     {
                         std::scoped_lock lock(frame_mutex_);
                         deadline = fallback_deadline_;
                     }
                     if (deadline != TimePoint{} && Clock::now() >= deadline) {
-                        if (!fallback_recreated_.exchange(true, std::memory_order_acq_rel)) {
+                        if (fallback_pending_.load(std::memory_order_acquire) &&
+                            !fallback_recreated_.exchange(true, std::memory_order_acq_rel)) {
                             {
                                 std::scoped_lock lock(frame_mutex_);
                                 fallback_deadline_ = Clock::now() + std::chrono::seconds(3);
@@ -740,10 +745,13 @@ namespace dcapture::linux_detail {
                             if (runtime_)
                                 runtime_->request_fallback(true);
                         } else {
+                            const bool was_reconnect = reconnect_pending_.exchange(false, std::memory_order_acq_rel);
                             fallback_pending_.store(false, std::memory_order_release);
                             std::scoped_lock lock(frame_mutex_);
-                            if (stream_error_.empty())
-                                stream_error_ = "PipeWire SHM fallback negotiation timed out";
+                            if (stream_error_.empty()) {
+                                stream_error_ = was_reconnect ? "PipeWire stream recovery timed out"
+                                                              : "PipeWire SHM fallback negotiation timed out";
+                            }
                         }
                     }
                 }
@@ -1003,8 +1011,17 @@ namespace dcapture::linux_detail {
             void schedule_shm_fallback(bool force_recreate = false) noexcept {
                 dmabuf_disabled_.store(true, std::memory_order_release);
                 gpu_active_.store(false, std::memory_order_release);
+                fallback_pending_.store(true, std::memory_order_release);
                 if (runtime_) {
                     runtime_->request_fallback(force_recreate);
+                }
+            }
+
+            void schedule_stream_reconnect() noexcept {
+                reconnect_pending_.store(true, std::memory_order_release);
+                gpu_active_.store(false, std::memory_order_release);
+                if (runtime_) {
+                    runtime_->request_fallback(true);
                 }
             }
 
@@ -1054,8 +1071,11 @@ namespace dcapture::linux_detail {
 
             void renegotiate_shm_on_loop_thread(bool force_recreate) noexcept {
                 try {
-                    dmabuf_disabled_.store(true, std::memory_order_release);
-                    fallback_pending_.store(true, std::memory_order_release);
+                    const bool reconnecting = reconnect_pending_.load(std::memory_order_acquire);
+                    if (!reconnecting) {
+                        dmabuf_disabled_.store(true, std::memory_order_release);
+                        fallback_pending_.store(true, std::memory_order_release);
+                    }
                     format_valid_ = false;
                     negotiated_dmabuf_ = false;
                     gpu_active_.store(false, std::memory_order_release);
@@ -1065,10 +1085,11 @@ namespace dcapture::linux_detail {
                         std::scoped_lock lock(frame_mutex_);
                         dropped = std::move(latest_frame_);
                         latest_frame_.reset();
-                        fallback_deadline_ = Clock::now() + std::chrono::seconds(3);
+                        fallback_deadline_ = Clock::now() + std::chrono::seconds(4);
                     }
                     dropped.reset();
 
+                    const bool allow_dmabuf = !dmabuf_disabled_.load(std::memory_order_acquire);
                     int res = -EINVAL;
                     if (!force_recreate && stream_) {
                         alignas(8) std::array<uint8_t, kPodBufferBytes> pod_buf{};
@@ -1077,7 +1098,7 @@ namespace dcapture::linux_detail {
                         builder.size = static_cast<uint32_t>(pod_buf.size());
 
                         std::array<const spa_pod*, 8> params{};
-                        const uint32_t param_count = build_enum_format_pods(&builder, false, params);
+                        const uint32_t param_count = build_enum_format_pods(&builder, allow_dmabuf, params);
                         if (param_count > 0) {
                             res = pw_->stream_update_params(stream_, params.data(), param_count);
                         }
@@ -1085,12 +1106,15 @@ namespace dcapture::linux_detail {
 
                     // Safe to recreate here because on_fallback_event runs outside any pw_stream callback (C5).
                     if (res < 0 && core_ && portal_node_id_ != 0) {
-                        fallback_recreated_.store(true, std::memory_order_release);
-                        res = create_and_connect_stream_on_loop_thread(false);
+                        if (!reconnecting)
+                            fallback_recreated_.store(true, std::memory_order_release);
+                        res = create_and_connect_stream_on_loop_thread(allow_dmabuf);
                         if (res < 0) {
                             fallback_pending_.store(false, std::memory_order_release);
+                            reconnect_pending_.store(false, std::memory_order_release);
                             std::scoped_lock lock(frame_mutex_);
-                            stream_error_ = "PipeWire SHM fallback stream recreation failed";
+                            stream_error_ = reconnecting ? "PipeWire stream reconnect failed"
+                                                         : "PipeWire SHM fallback stream recreation failed";
                             frame_cv_.notify_all();
                         }
                     }
@@ -1110,15 +1134,31 @@ namespace dcapture::linux_detail {
                 try {
                     switch (state) {
                         case PW_STREAM_STATE_ERROR: {
+                            // Transient negotiation errors (e.g. during rapid window resize on Wayland)
+                            // can be recovered cleanly by reconnecting pw_stream to the existing portal node.
+                            if (self->portal_node_id_ != 0 &&
+                                self->stream_recovery_attempts_.fetch_add(1, std::memory_order_acq_rel) <
+                                    kMaxStreamRecoveryAttempts) {
+                                log_message(LogLevel::Warning,
+                                            std::string("PipeWireCaptureBackend: stream error (") +
+                                                (error ? error : "unknown") + "); reconnecting stream");
+                                self->schedule_stream_reconnect();
+                                return;
+                            }
+                            self->fallback_pending_.store(false, std::memory_order_release);
+                            self->reconnect_pending_.store(false, std::memory_order_release);
                             std::scoped_lock lock(self->frame_mutex_);
                             self->stream_error_ = error ? std::string(error) : "PipeWire stream error";
                             self->frame_cv_.notify_all();
                             return;
                         }
                         case PW_STREAM_STATE_UNCONNECTED:
-                            // Ignore disconnect only while actively tearing down/recreating the stream.
-                            if (self->recreating_stream_.load(std::memory_order_acquire))
+                            // Ignore disconnect while tearing down, recreating, or recovering the stream.
+                            if (self->recreating_stream_.load(std::memory_order_acquire) ||
+                                self->fallback_pending_.load(std::memory_order_acquire) ||
+                                self->reconnect_pending_.load(std::memory_order_acquire)) {
                                 return;
+                            }
                             self->stream_ended_.store(true, std::memory_order_release);
                             self->frame_cv_.notify_all();
                             return;
@@ -1198,99 +1238,148 @@ namespace dcapture::linux_detail {
                     }
 
                     const bool dmabuf_off = dmabuf_disabled_.load(std::memory_order_acquire);
-                    if (mod_prop != nullptr && dmabuf_off) {
+                    const bool has_dmabuf_modifier =
+                        (mod_prop != nullptr) && (parsed.modifier != DRM_FORMAT_MOD_INVALID);
+                    if (has_dmabuf_modifier && dmabuf_off) {
                         // Never destroy/recreate stream inside on_param_changed; defer via fallback event (C5).
                         schedule_shm_fallback();
                         return;
                     }
 
-                    const bool use_dmabuf = (mod_prop != nullptr) && !dmabuf_off;
+                    const bool use_dmabuf = has_dmabuf_modifier && !dmabuf_off;
                     video_info_ = parsed;
                     format_valid_ = true;
                     negotiated_dmabuf_ = use_dmabuf;
                     negotiated_modifier_ = use_dmabuf ? parsed.modifier : DRM_FORMAT_MOD_INVALID;
                     gpu_active_.store(use_dmabuf, std::memory_order_release);
 
-                    alignas(8) std::array<uint8_t, 2048> pod_buf{};
-                    spa_pod_builder builder{};
-                    builder.data = pod_buf.data();
-                    builder.size = static_cast<uint32_t>(pod_buf.size());
+                    const auto apply_buffer_params = [&](bool include_shm_geometry) -> int {
+                        alignas(8) std::array<uint8_t, 2048> pod_buf{};
+                        spa_pod_builder builder{};
+                        builder.data = pod_buf.data();
+                        builder.size = static_cast<uint32_t>(pod_buf.size());
 
-                    std::array<const spa_pod*, 3> params{};
-                    uint32_t param_count = 0;
+                        std::array<const spa_pod*, 3> params{};
+                        uint32_t param_count = 0;
 
-                    // 1. SPA_PARAM_Buffers
-                    {
-                        spa_pod_frame obj{};
-                        spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+                        // 1. SPA_PARAM_Buffers
+                        {
+                            spa_pod_frame obj{};
+                            spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
 
-                        spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_buffers, 0);
-                        spa_pod_frame buf_choice{};
-                        spa_pod_builder_push_choice(&builder, &buf_choice, SPA_CHOICE_Range, 0);
-                        spa_pod_builder_int(&builder, kDefaultStreamBuffers);
-                        spa_pod_builder_int(&builder, kMinStreamBuffers);
-                        spa_pod_builder_int(&builder, kMaxStreamBuffers);
-                        spa_pod_builder_pop(&builder, &buf_choice);
+                            spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_buffers, 0);
+                            spa_pod_frame buf_choice{};
+                            spa_pod_builder_push_choice(&builder, &buf_choice, SPA_CHOICE_Range, 0);
+                            spa_pod_builder_int(&builder, kDefaultStreamBuffers);
+                            spa_pod_builder_int(&builder, kMinStreamBuffers);
+                            spa_pod_builder_int(&builder, kMaxStreamBuffers);
+                            spa_pod_builder_pop(&builder, &buf_choice);
 
-                        spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_dataType, 0);
-                        spa_pod_frame dt_choice{};
-                        spa_pod_builder_push_choice(&builder, &dt_choice, SPA_CHOICE_Flags, 0);
-                        const int mask = use_dmabuf ? static_cast<int>(1u << SPA_DATA_DmaBuf)
-                                                    : static_cast<int>((1u << SPA_DATA_MemFd) | (1u << SPA_DATA_MemPtr));
-                        spa_pod_builder_int(&builder, mask);
-                        spa_pod_builder_pop(&builder, &dt_choice);
+                            if (!use_dmabuf && include_shm_geometry) {
+                                const uint64_t min_stride_u64 = static_cast<uint64_t>(parsed.size.width) * 4u;
+                                const uint64_t min_size_u64 = min_stride_u64 * static_cast<uint64_t>(parsed.size.height);
+                                constexpr uint64_t kMaxInt32 =
+                                    static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+                                if (min_stride_u64 > 0 && min_stride_u64 <= kMaxInt32 && min_size_u64 > 0 &&
+                                    min_size_u64 <= kMaxInt32) {
+                                    const int32_t min_stride = static_cast<int32_t>(min_stride_u64);
+                                    const int32_t min_size = static_cast<int32_t>(min_size_u64);
+                                    const int32_t max_int = std::numeric_limits<int32_t>::max();
 
-                        if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
-                            params[param_count++] = pod;
-                    }
+                                    spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_blocks, 0);
+                                    spa_pod_builder_int(&builder, 1);
 
-                    // 2. SPA_PARAM_Meta: Header
-                    {
-                        spa_pod_frame obj{};
-                        spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta);
-                        spa_pod_builder_prop(&builder, SPA_PARAM_META_type, 0);
-                        spa_pod_builder_id(&builder, SPA_META_Header);
-                        spa_pod_builder_prop(&builder, SPA_PARAM_META_size, 0);
-                        spa_pod_builder_int(&builder, static_cast<int32_t>(sizeof(spa_meta_header)));
-                        if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
-                            params[param_count++] = pod;
-                    }
+                                    spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_stride, 0);
+                                    spa_pod_frame stride_choice{};
+                                    spa_pod_builder_push_choice(&builder, &stride_choice, SPA_CHOICE_Range, 0);
+                                    spa_pod_builder_int(&builder, min_stride);
+                                    spa_pod_builder_int(&builder, min_stride);
+                                    spa_pod_builder_int(&builder, max_int);
+                                    spa_pod_builder_pop(&builder, &stride_choice);
 
-                    // 3. SPA_PARAM_Meta: VideoCrop
-                    {
-                        spa_pod_frame obj{};
-                        spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta);
-                        spa_pod_builder_prop(&builder, SPA_PARAM_META_type, 0);
-                        spa_pod_builder_id(&builder, SPA_META_VideoCrop);
-                        spa_pod_builder_prop(&builder, SPA_PARAM_META_size, 0);
-                        spa_pod_builder_int(&builder, static_cast<int32_t>(sizeof(spa_meta_region)));
-                        if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
-                            params[param_count++] = pod;
-                    }
-
-                    if (!pod_builder_overflowed(&builder) && param_count > 0) {
-                        const int upd = pw_->stream_update_params(stream_, params.data(), param_count);
-                        if (upd < 0) {
-                            format_valid_ = false;
-                            negotiated_dmabuf_ = false;
-                            gpu_active_.store(false, std::memory_order_release);
-                            if (use_dmabuf) {
-                                schedule_shm_fallback();
-                            } else if (!fallback_recreated_.exchange(true, std::memory_order_acq_rel)) {
-                                schedule_shm_fallback(true);
-                            } else {
-                                fallback_pending_.store(false, std::memory_order_release);
-                                std::scoped_lock lock(frame_mutex_);
-                                stream_error_ = "PipeWire SHM buffer negotiation failed";
-                                frame_cv_.notify_all();
+                                    spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_size, 0);
+                                    spa_pod_frame size_choice{};
+                                    spa_pod_builder_push_choice(&builder, &size_choice, SPA_CHOICE_Range, 0);
+                                    spa_pod_builder_int(&builder, min_size);
+                                    spa_pod_builder_int(&builder, min_size);
+                                    spa_pod_builder_int(&builder, max_int);
+                                    spa_pod_builder_pop(&builder, &size_choice);
+                                }
                             }
-                            return;
+
+                            spa_pod_builder_prop(&builder, SPA_PARAM_BUFFERS_dataType, 0);
+                            spa_pod_frame dt_choice{};
+                            spa_pod_builder_push_choice(&builder, &dt_choice, SPA_CHOICE_Flags, 0);
+                            const int mask = use_dmabuf ? static_cast<int>(1u << SPA_DATA_DmaBuf)
+                                                        : static_cast<int>((1u << SPA_DATA_MemFd) | (1u << SPA_DATA_MemPtr));
+                            spa_pod_builder_int(&builder, mask);
+                            spa_pod_builder_pop(&builder, &dt_choice);
+
+                            if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
+                                params[param_count++] = pod;
                         }
-                        if (!use_dmabuf && fallback_pending_.exchange(false, std::memory_order_acq_rel)) {
-                            fell_back_to_cpu_.store(true, std::memory_order_release);
+
+                        // 2. SPA_PARAM_Meta: Header
+                        {
+                            spa_pod_frame obj{};
+                            spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta);
+                            spa_pod_builder_prop(&builder, SPA_PARAM_META_type, 0);
+                            spa_pod_builder_id(&builder, SPA_META_Header);
+                            spa_pod_builder_prop(&builder, SPA_PARAM_META_size, 0);
+                            spa_pod_builder_int(&builder, static_cast<int32_t>(sizeof(spa_meta_header)));
+                            if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
+                                params[param_count++] = pod;
+                        }
+
+                        // 3. SPA_PARAM_Meta: VideoCrop
+                        {
+                            spa_pod_frame obj{};
+                            spa_pod_builder_push_object(&builder, &obj, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta);
+                            spa_pod_builder_prop(&builder, SPA_PARAM_META_type, 0);
+                            spa_pod_builder_id(&builder, SPA_META_VideoCrop);
+                            spa_pod_builder_prop(&builder, SPA_PARAM_META_size, 0);
+                            spa_pod_builder_int(&builder, static_cast<int32_t>(sizeof(spa_meta_region)));
+                            if (auto* pod = static_cast<const spa_pod*>(spa_pod_builder_pop(&builder, &obj)))
+                                params[param_count++] = pod;
+                        }
+
+                        if (pod_builder_overflowed(&builder) || param_count == 0)
+                            return -ENOMEM;
+                        return pw_->stream_update_params(stream_, params.data(), param_count);
+                    };
+
+                    int upd = apply_buffer_params(!use_dmabuf);
+                    if (upd < 0 && !use_dmabuf) {
+                        // Fallback to minimal SPA_PARAM_Buffers if producer rejects size/stride ranges.
+                        upd = apply_buffer_params(false);
+                    }
+                    if (upd < 0) {
+                        format_valid_ = false;
+                        negotiated_dmabuf_ = false;
+                        gpu_active_.store(false, std::memory_order_release);
+                        if (use_dmabuf) {
+                            schedule_shm_fallback();
+                        } else if (stream_recovery_attempts_.fetch_add(1, std::memory_order_acq_rel) <
+                                   kMaxStreamRecoveryAttempts) {
+                            schedule_stream_reconnect();
+                        } else {
+                            fallback_pending_.store(false, std::memory_order_release);
+                            reconnect_pending_.store(false, std::memory_order_release);
                             std::scoped_lock lock(frame_mutex_);
-                            fallback_deadline_ = TimePoint{};
+                            stream_error_ = "PipeWire SHM buffer negotiation failed";
+                            frame_cv_.notify_all();
                         }
+                        return;
+                    }
+                    const bool cleared_reconnect = reconnect_pending_.exchange(false, std::memory_order_acq_rel);
+                    const bool cleared_fallback =
+                        !use_dmabuf && fallback_pending_.exchange(false, std::memory_order_acq_rel);
+                    if (cleared_fallback) {
+                        fell_back_to_cpu_.store(true, std::memory_order_release);
+                    }
+                    if (cleared_fallback || cleared_reconnect) {
+                        std::scoped_lock lock(frame_mutex_);
+                        fallback_deadline_ = TimePoint{};
                     }
                 } catch (...) {
                 }
@@ -1483,7 +1572,7 @@ namespace dcapture::linux_detail {
                             int64_t capture_ts_us) {
                 spa_buffer* sb = pw_buf->buffer;
                 const spa_data& d = sb->datas[0];
-                if (!d.chunk || d.chunk->stride <= 0 || content.empty() || width <= 0 || height <= 0 ||
+                if (!d.chunk || d.chunk->stride < 0 || content.empty() || width <= 0 || height <= 0 ||
                     content.x < 0 || content.y < 0 || content.x + content.width > width ||
                     content.y + content.height > height) {
                     return;
@@ -1494,13 +1583,16 @@ namespace dcapture::linux_detail {
                 if (d.chunk->size == 0 || d.maxsize == 0)
                     return;
 
-                const uint32_t stride = static_cast<uint32_t>(d.chunk->stride);
+                const uint64_t min_row_bytes = static_cast<uint64_t>(width) * 4u;
+                const uint32_t stride =
+                    (d.chunk->stride > 0) ? static_cast<uint32_t>(d.chunk->stride)
+                                          : static_cast<uint32_t>(std::min<uint64_t>(
+                                                min_row_bytes, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
                 const uint32_t chunk_offset = d.chunk->offset;
                 const uint32_t chunk_size = d.chunk->size;
                 if (chunk_offset > d.maxsize || chunk_size > d.maxsize - chunk_offset)
                     return;
 
-                const uint64_t min_row_bytes = static_cast<uint64_t>(width) * 4u;
                 if (stride < min_row_bytes)
                     return;
 
@@ -1581,6 +1673,7 @@ namespace dcapture::linux_detail {
             }
 
             void publish_frame(CapturedFrame frame) {
+                stream_recovery_attempts_.store(0, std::memory_order_release);
                 std::optional<CapturedFrame> replaced;
                 {
                     std::scoped_lock lock(frame_mutex_);
@@ -1634,6 +1727,8 @@ namespace dcapture::linux_detail {
             std::atomic<bool> dmabuf_disabled_{false};
             std::atomic<bool> fallback_pending_{false};
             std::atomic<bool> fallback_recreated_{false};
+            std::atomic<bool> reconnect_pending_{false};
+            std::atomic<uint32_t> stream_recovery_attempts_{0};
             std::atomic<bool> recreating_stream_{false};
             std::atomic<bool> gpu_active_{false};
             std::atomic<bool> fell_back_to_cpu_{false};

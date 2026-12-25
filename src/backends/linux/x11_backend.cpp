@@ -1453,25 +1453,63 @@ namespace dcapture::linux_detail {
 #endif
 
                 const int64_t ts_us = monotonic_now_us();
-                X11ErrorTrap trap(*x11_, display_.get());
-                XImage* image = x11_->get_image(display_.get(),
-                                                source_drawable,
-                                                0,
-                                                0,
-                                                static_cast<unsigned int>(attrs.width),
-                                                static_cast<unsigned int>(attrs.height),
-                                                AllPlanes,
-                                                ZPixmap);
-                const unsigned char err = trap.finish();
-                if (err == BadWindow || err == BadDrawable) {
+                XImage* image = nullptr;
+                unsigned char err = 0;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    X11ErrorTrap trap(*x11_, display_.get());
+                    image = x11_->get_image(display_.get(),
+                                            source_drawable,
+                                            0,
+                                            0,
+                                            static_cast<unsigned int>(attrs.width),
+                                            static_cast<unsigned int>(attrs.height),
+                                            AllPlanes,
+                                            ZPixmap);
+                    err = trap.finish();
+                    if (err == 0 && image)
+                        break;
+
                     destroy_ximage(image);
-                    reset_named_pixmap();
-                    return PollResult{
-                        .status = PollStatus::NoFrame,
-                        .frame = std::nullopt,
-                        .message = {},
-                        .fell_back_to_cpu = false,
-                    };
+                    image = nullptr;
+
+                    // Window resize can invalidate the XComposite backing pixmap mid-capture
+                    // (producing BadMatch or BadDrawable). Reset it and retry once with fresh geometry.
+                    if (source_drawable == named_pixmap_ || err == BadMatch || err == BadDrawable ||
+                        err == BadWindow) {
+                        reset_named_pixmap();
+                        pixmap_invalidated_ = true;
+                    }
+                    if (attempt == 1 || err == BadWindow)
+                        break;
+
+                    XWindowAttributes refreshed{};
+                    {
+                        X11ErrorTrap attr_trap(*x11_, display_.get());
+                        const Status ok = x11_->get_window_attributes(display_.get(), target_window_, &refreshed);
+                        const unsigned char aerr = attr_trap.finish();
+                        if (aerr != 0 || ok == 0 || refreshed.map_state != IsViewable || refreshed.width <= 0 ||
+                            refreshed.height <= 0 || refreshed.width > kMaxFrameDimension ||
+                            refreshed.height > kMaxFrameDimension) {
+                            break;
+                        }
+                    }
+                    attrs = refreshed;
+                    source_drawable = target_window_;
+#if DCAPTURE_HAVE_XCOMPOSITE_HEADER
+                    if (composite_supported_) {
+                        if (const XCompositeLib* xcomp = xcomposite_lib()) {
+                            X11ErrorTrap pm_trap(*x11_, display_.get());
+                            Pixmap pm = xcomp->name_window_pixmap(display_.get(), target_window_);
+                            if (pm_trap.finish() == 0 && pm != None) {
+                                named_pixmap_ = pm;
+                                pixmap_width_ = attrs.width;
+                                pixmap_height_ = attrs.height;
+                                source_drawable = named_pixmap_;
+                                pixmap_invalidated_ = false;
+                            }
+                        }
+                    }
+#endif
                 }
                 if (err != 0 || !image) {
                     destroy_ximage(image);

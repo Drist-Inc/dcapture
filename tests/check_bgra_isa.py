@@ -21,6 +21,7 @@ AVX512BW_OPMASK_MNEMONICS = {
 AVX512DQ_MNEMONICS = {
     "vpmullq", "vandps", "vandpd", "vandnps", "vandnpd",
     "vorps", "vorpd", "vxorps", "vxorpd",
+    "vextractf32x8", "vextracti32x8", "vinsertf32x8", "vinserti32x8",
     "vextractf64x2", "vextracti64x2", "vinsertf64x2", "vinserti64x2",
     "vbroadcastf32x2", "vbroadcastf64x2", "vbroadcasti32x2", "vbroadcasti64x2",
     "vpmovm2d", "vpmovm2q", "vpmovd2m", "vpmovq2m",
@@ -39,7 +40,7 @@ POST_SSE2_MNEMONICS = {
 }
 COMMENT_RE = re.compile(r"#.*$")
 HEX_ADDR_RE = re.compile(r"0[xX][0-9a-fA-F]+")
-INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(\S.*)$")
+INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*([a-zA-Z].*)$")
 
 
 def classify_insn(raw_bytes: list[int], mn: str) -> dict[str, bool]:
@@ -59,7 +60,10 @@ def classify_insn(raw_bytes: list[int], mn: str) -> dict[str, bool]:
 def decoder_self_test() -> None:
     assert classify_insn([0x62, 0xF2, 0x7D, 0x48, 0x00, 0xC1], "vpshufb")["avx512bw"]
     assert classify_insn([0x62, 0xF1, 0x7C, 0x48, 0x56, 0xC1], "vorps")["avx512dq"]
+    assert classify_insn([0x62, 0xF3, 0x7D, 0x48, 0x3B, 0xC1, 0x01], "vextracti32x8")["avx512dq"]
+    assert classify_insn([0x62, 0xF3, 0x7D, 0x48, 0x3A, 0xC1, 0x01], "vinserti32x8")["avx512dq"]
     assert classify_insn([0xC4, 0xE2, 0x78, 0xF7, 0xC1], "shlx")["bmi"]
+    assert INSN_LINE_RE.match("  7c6:\t62 08 ") is None
 
 
 def analyze_tu(lines: list[str]) -> tuple[dict[str, int], str]:
@@ -107,11 +111,16 @@ def main() -> None:
     args = parser.parse_args()
 
     decoder_self_test()
-    assembly = subprocess.check_output([args.objdump, "-d", args.archive], text=True)
+    cmd = [args.objdump, "-d", args.archive]
+    if "llvm" not in pathlib.Path(args.objdump).name.lower():
+        cmd = [args.objdump, "-dw", args.archive]
+    assembly = subprocess.check_output(cmd, text=True)
     objects: dict[str, list[str]] = {}
     architecture = ""
     current = None
     khasher = hashlib.sha256()
+    khasher.update(pathlib.Path(__file__).read_bytes())
+    khasher.update(b"\x00")
 
     for line in assembly.splitlines():
         if "file format" in line:

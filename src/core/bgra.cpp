@@ -95,7 +95,8 @@ namespace dcapture::detail {
 
             uint32_t r1[4]{};
             cpuid_query(1, 0, r1);
-            f.sse41 = (r1[2] & (1u << 19)) != 0;
+            const bool ssse3 = (r1[2] & (1u << 9)) != 0;
+            f.sse41 = ssse3 && ((r1[2] & (1u << 19)) != 0);
 
             const bool osxsave = (r1[2] & (1u << 27)) != 0;
             const bool avx = (r1[2] & (1u << 28)) != 0;
@@ -105,8 +106,14 @@ namespace dcapture::detail {
                 const bool zmm_ok = (xcr0 & 0xE6u) == 0xE6u;
                 uint32_t r7[4]{};
                 cpuid_query(7, 0, r7);
-                f.avx2 = ymm_ok && ((r7[1] & (1u << 5)) != 0);
+#if defined(_MSC_VER)
+                constexpr uint32_t kAvx2Mask = (1u << 5) | (1u << 3) | (1u << 8);
+                constexpr uint32_t kAvx512Mask = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+#else
+                constexpr uint32_t kAvx2Mask = (1u << 5);
                 constexpr uint32_t kAvx512Mask = (1u << 16) | (1u << 30) | (1u << 31);
+#endif
+                f.avx2 = f.sse41 && ymm_ok && ((r7[1] & kAvx2Mask) == kAvx2Mask);
                 f.avx512 = f.avx2 && zmm_ok && ((r7[1] & kAvx512Mask) == kAvx512Mask);
             }
             return f;

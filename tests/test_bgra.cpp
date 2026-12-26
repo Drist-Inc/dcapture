@@ -28,15 +28,23 @@ namespace {
         }
         for (auto& worker : workers) worker.join();
         for (const auto row : selected) DCAPTURE_CHECK(row == bgra_row(true, true));
-        const bool dispatched = selected[0] != baseline_bgra_row(true, true);
-#if defined(__linux__) && defined(__x86_64__)
-        DCAPTURE_CHECK(dispatched == static_cast<bool>(__builtin_cpu_supports("avx2")));
-#endif
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
-        DCAPTURE_CHECK(!dispatched);
+#if defined(DCAPTURE_HAVE_AVX2)
+        const BgraRow expected = bgra_supports_avx512()  ? avx512_bgra_row(true, true)
+                                 : bgra_supports_avx2()  ? avx2_bgra_row(true, true)
+                                 : bgra_supports_sse41() ? sse41_bgra_row(true, true)
+                                                         : baseline_bgra_row(true, true);
+        DCAPTURE_CHECK(selected[0] == expected);
+        const char* runtime_name = bgra_supports_avx512()  ? "AVX-512"
+                                   : bgra_supports_avx2()  ? "AVX2"
+                                   : bgra_supports_sse41() ? "SSE4.1"
+                                                           : "baseline";
+        std::cout << "BGRA runtime: " << runtime_name << '\n';
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        DCAPTURE_CHECK(selected[0] == baseline_bgra_row(true, true));
         std::cout << "BGRA runtime: NEON\n";
 #else
-        std::cout << "BGRA runtime: " << (dispatched ? "AVX2" : "baseline") << '\n';
+        DCAPTURE_CHECK(selected[0] == baseline_bgra_row(true, true));
+        std::cout << "BGRA runtime: baseline\n";
 #endif
     }
 

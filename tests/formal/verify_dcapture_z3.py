@@ -22,8 +22,13 @@ targeted SAT mutants exercising the same property and domain.
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import z3
@@ -857,14 +862,119 @@ def prove_hold_demand_heartbeat_invariants() -> None:
     )
 
 
+def prove_bgra_rtcd_ud_freedom() -> None:
+    """Prove x86_64 BGRA RTCD CPUID + XCR0 #UD-freedom over unconstrained symbolic BitVecs."""
+    max_leaf = z3.BitVec("bgra_max_leaf", 32)
+    r1_ecx = z3.BitVec("bgra_r1_ecx", 32)
+    r7_ebx = z3.BitVec("bgra_r7_ebx", 32)
+    xcr0 = z3.BitVec("bgra_xcr0", 64)
+
+    bit = lambda reg, b: (reg & (1 << b)) != 0
+
+    def model_rtcd(
+        check_osxsave: bool = True,
+        check_xcr0_avx: bool = True,
+        check_xcr0_avx512: bool = True,
+        check_ssse3: bool = True,
+        check_avx512bw: bool = True,
+        check_avx512vl: bool = True,
+    ):
+        has_leaf1 = z3.UGE(max_leaf, 1)
+        has_leaf7 = z3.UGE(max_leaf, 7)
+        ssse3_ok = bit(r1_ecx, 9) if check_ssse3 else z3.BoolVal(True)
+        sse41 = z3.And(has_leaf1, ssse3_ok, bit(r1_ecx, 19))
+        osxsave = bit(r1_ecx, 27) if check_osxsave else z3.BoolVal(True)
+        avx = bit(r1_ecx, 28)
+        can_xgetbv = z3.And(has_leaf1, osxsave, avx, has_leaf7)
+        ymm_ok = ((xcr0 & 0x6) == 0x6) if check_xcr0_avx else z3.BoolVal(True)
+        zmm_ok = ((xcr0 & 0xE6) == 0xE6) if check_xcr0_avx512 else z3.BoolVal(True)
+        avx2 = z3.And(can_xgetbv, sse41, ymm_ok, bit(r7_ebx, 5))
+        bw_ok = bit(r7_ebx, 30) if check_avx512bw else z3.BoolVal(True)
+        vl_ok = bit(r7_ebx, 31) if check_avx512vl else z3.BoolVal(True)
+        avx512 = z3.And(avx2, zmm_ok, bit(r7_ebx, 16), bw_ok, vl_ok)
+        return can_xgetbv, sse41, avx2, avx512
+
+    req_xgetbv = z3.And(z3.UGE(max_leaf, 1), bit(r1_ecx, 27))
+    req_sse41 = z3.And(z3.UGE(max_leaf, 1), bit(r1_ecx, 9), bit(r1_ecx, 19))
+    req_avx2 = z3.And(req_sse41, req_xgetbv, bit(r1_ecx, 28), (xcr0 & 0x6) == 0x6, z3.UGE(max_leaf, 7), bit(r7_ebx, 5))
+    req_avx512 = z3.And(req_avx2, (xcr0 & 0xE6) == 0xE6, bit(r7_ebx, 16), bit(r7_ebx, 30), bit(r7_ebx, 31))
+
+    def safety(can_xgetbv, sse41, avx2, avx512):
+        return z3.And(
+            z3.Implies(can_xgetbv, req_xgetbv),
+            z3.Implies(sse41, req_sse41),
+            z3.Implies(avx2, req_avx2),
+            z3.Implies(avx512, req_avx512),
+        )
+
+    expect_unsat("bgra_rtcd_ud_freedom_all_paths", z3.Not(safety(*model_rtcd())))
+    expect_sat("bgra_rtcd_mutant_drop_osxsave", z3.Not(safety(*model_rtcd(check_osxsave=False))))
+    expect_sat("bgra_rtcd_mutant_drop_xcr0_avx", z3.Not(safety(*model_rtcd(check_xcr0_avx=False))))
+    expect_sat("bgra_rtcd_mutant_drop_xcr0_avx512", z3.Not(safety(*model_rtcd(check_xcr0_avx512=False))))
+    expect_sat("bgra_rtcd_mutant_drop_ssse3", z3.Not(safety(*model_rtcd(check_ssse3=False))))
+    expect_sat("bgra_rtcd_mutant_drop_avx512bw", z3.Not(safety(*model_rtcd(check_avx512bw=False))))
+    expect_sat("bgra_rtcd_mutant_drop_avx512vl", z3.Not(safety(*model_rtcd(check_avx512vl=False))))
+
+
+def compute_khash() -> str:
+    h = hashlib.sha256()
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "tests/formal/verify_dcapture_z3.py",
+        "src/core/bgra.hpp",
+        "src/core/bgra.cpp",
+        "src/core/bgra_sse41.cpp",
+        "src/core/bgra_avx2.cpp",
+        "src/core/bgra_avx512.cpp",
+    ):
+        p = root / rel
+        if p.is_file():
+            h.update(rel.encode() + b"\x00" + p.read_bytes() + b"\x00")
+    return h.hexdigest()
+
+
+def write_cache_atomic(cache_path: Path, payload: dict) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), prefix=".tmp_z3_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-dir", default="")
+    args = parser.parse_args()
+
+    cache_dir = args.cache_dir or os.environ.get("DCAPTURE_PROOF_CACHE", "")
+    khash = compute_khash() if cache_dir else ""
+    cache_path = Path(cache_dir) / f"z3_{khash}.json" if cache_dir else None
+    if cache_path and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("status") == "PASS" and cached.get("khash") == khash:
+                print(f"[CACHE HIT] K-hash={khash[:16]} (dcapture_z3)")
+                return
+        except (OSError, json.JSONDecodeError):
+            pass
+
     prove_fit_within_and_nv12()
     prove_checked_bgra_bytes()
     prove_slot_pool_invariants()
     prove_capture_pacer_invariants()
     prove_hold_demand_heartbeat_invariants()
     prove_bgra_rows()
-    print(f"All dcapture Z3 formal proofs PASSED ({UNSAT_COUNT} UNSAT theorems, {SAT_MUTANT_COUNT} SAT mutants caught).")
+    prove_bgra_rtcd_ud_freedom()
+    if cache_path:
+        write_cache_atomic(cache_path, {"status": "PASS", "tool": "verify_dcapture_z3", "khash": khash})
+    print(f"All dcapture Z3 formal proofs + RTCD #UD-freedom PASSED ({UNSAT_COUNT} UNSAT theorems, {SAT_MUTANT_COUNT} SAT mutants caught).")
 
 
 if __name__ == "__main__":

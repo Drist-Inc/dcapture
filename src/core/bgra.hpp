@@ -10,9 +10,17 @@ namespace dcapture::detail {
 
     [[nodiscard]] BgraRow bgra_row(bool swap_rb, bool force_opaque) noexcept;
     [[nodiscard]] BgraRow baseline_bgra_row(bool swap_rb, bool force_opaque) noexcept;
+#ifdef DCAPTURE_HAVE_AVX2
+    [[nodiscard]] BgraRow sse41_bgra_row(bool swap_rb, bool force_opaque) noexcept;
+    [[nodiscard]] BgraRow avx2_bgra_row(bool swap_rb, bool force_opaque) noexcept;
+    [[nodiscard]] BgraRow avx512_bgra_row(bool swap_rb, bool force_opaque) noexcept;
+    [[nodiscard]] bool bgra_supports_sse41() noexcept;
+    [[nodiscard]] bool bgra_supports_avx2() noexcept;
+    [[nodiscard]] bool bgra_supports_avx512() noexcept;
+#endif
 
     inline constexpr uint32_t kOpaqueAlpha = 0xff000000u;
-    inline constexpr uint8_t kSwapRb[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+    alignas(64) inline constexpr uint8_t kSwapRb[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
 
     template<bool Swap, bool Opaque>
     void bgra_tail(const uint8_t* src, uint8_t* dst, size_t count) noexcept {

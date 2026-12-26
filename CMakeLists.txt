@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(dcapture VERSION 0.3.0 LANGUAGES CXX C)
 
 include(cmake/ReproducibleBuild.cmake)
+include(CheckCXXCompilerFlag)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -115,14 +116,30 @@ add_library(dcapture::dcapture ALIAS dcapture)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$"
         AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    target_sources(dcapture PRIVATE src/core/bgra_avx2.cpp)
+    target_sources(dcapture PRIVATE
+        src/core/bgra_sse41.cpp
+        src/core/bgra_avx2.cpp
+        src/core/bgra_avx512.cpp
+    )
     set_source_files_properties(src/core/bgra.cpp PROPERTIES COMPILE_DEFINITIONS DCAPTURE_HAVE_AVX2)
     if(MSVC)
         set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/core/bgra_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     else()
+        check_cxx_compiler_flag("-malign-data=cacheline" DCAPTURE_HAS_ALIGN_DATA_CACHELINE)
+        set(DCAPTURE_ALIGN_FLAG "")
+        if(DCAPTURE_HAS_ALIGN_DATA_CACHELINE)
+            set(DCAPTURE_ALIGN_FLAG "-malign-data=cacheline")
+        endif()
         # Keep runtime detection and the fallback portable even with a native parent build.
-        set_source_files_properties(src/core/bgra.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mno-sse3;-mno-avx")
-        set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mavx2;-mno-avx512f")
+        set_source_files_properties(src/core/bgra.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mno-sse3;-mno-avx;${DCAPTURE_ALIGN_FLAG}")
+        set_source_files_properties(src/core/bgra_sse41.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-msse4.1;-mno-avx;${DCAPTURE_ALIGN_FLAG}")
+        set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mavx2;-mno-avx512f;${DCAPTURE_ALIGN_FLAG}")
+        set_source_files_properties(src/core/bgra_avx512.cpp PROPERTIES
+            COMPILE_OPTIONS "-march=x86-64;-mavx512f;-mavx512bw;-mavx512vl;${DCAPTURE_ALIGN_FLAG}")
     endif()
 endif()
 
@@ -415,6 +432,10 @@ if(DCAPTURE_BUILD_TESTS)
     endforeach()
 
     target_include_directories(test_bgra PRIVATE src)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$"
+            AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        target_compile_definitions(test_bgra PRIVATE DCAPTURE_HAVE_AVX2)
+    endif()
     target_include_directories(virtual_camera_test PRIVATE src)
     add_executable(bench_bgra EXCLUDE_FROM_ALL tests/bench_bgra.cpp)
     target_include_directories(bench_bgra PRIVATE src)

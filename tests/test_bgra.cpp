@@ -43,7 +43,18 @@ namespace {
     void check_row(std::span<const uint8_t> src, std::span<uint8_t> storage, size_t offset, size_t pixels) {
         for (bool swap : {false, true}) {
             for (bool opaque : {false, true}) {
-                for (auto convert : {baseline_bgra_row(swap, opaque), bgra_row(swap, opaque)}) {
+                std::vector<BgraRow> candidates = {baseline_bgra_row(swap, opaque), bgra_row(swap, opaque)};
+#ifdef DCAPTURE_HAVE_AVX2
+                if (swap || opaque) {
+                    if (bgra_supports_sse41())
+                        candidates.push_back(sse41_bgra_row(swap, opaque));
+                    if (bgra_supports_avx2())
+                        candidates.push_back(avx2_bgra_row(swap, opaque));
+                    if (bgra_supports_avx512())
+                        candidates.push_back(avx512_bgra_row(swap, opaque));
+                }
+#endif
+                for (auto convert : candidates) {
                     std::ranges::fill(storage, 0xa5);
                     auto* dst = storage.data() + offset;
                     convert(src.data(), dst, pixels);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dcapture VERSION 0.3.0 LANGUAGES CXX C)
+project(dcapture VERSION 0.3.3 LANGUAGES CXX C)
 
 include(cmake/ReproducibleBuild.cmake)
 include(CheckCXXCompilerFlag)
@@ -123,6 +123,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x64)$"
     )
     set_source_files_properties(src/core/bgra.cpp PROPERTIES COMPILE_DEFINITIONS DCAPTURE_HAVE_AVX2)
     if(MSVC)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            set_source_files_properties(src/core/bgra_sse41.cpp PROPERTIES COMPILE_OPTIONS "-clang:-msse4.1")
+        endif()
         set_source_files_properties(src/core/bgra_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(src/core/bgra_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     else()

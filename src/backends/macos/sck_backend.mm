@@ -1,5 +1,6 @@
 #include "sck_backend.hpp"
 
+#include "core/cpu_buffer_pool.hpp"
 #include "sck_picker.hpp"
 
 #if __has_feature(objc_arc)
@@ -407,39 +408,6 @@ namespace dcapture::macos::detail {
             return ScopedObjcRef<SCWindow*>([static_cast<SCWindow*>(pending->object) retain]);
         }
 
-        struct CpuBufferPool : std::enable_shared_from_this<CpuBufferPool> {
-            CpuBufferPool() { free_list.reserve(kMaxCpuPoolBuffers); }
-
-            std::shared_ptr<std::vector<uint8_t>> acquire(size_t bytes) {
-                std::unique_ptr<std::vector<uint8_t>> buf;
-                {
-                    std::scoped_lock lock(mutex);
-                    if (!free_list.empty()) {
-                        buf = std::move(free_list.back());
-                        free_list.pop_back();
-                    }
-                }
-                if (!buf)
-                    buf = std::make_unique<std::vector<uint8_t>>();
-                buf->resize(bytes);
-
-                auto pool = shared_from_this();
-                std::vector<uint8_t>* raw = buf.release();
-                return std::shared_ptr<std::vector<uint8_t>>(
-                    raw, [pool = std::move(pool)](std::vector<uint8_t>* ptr) noexcept {
-                        if (!ptr)
-                            return;
-                        std::unique_ptr<std::vector<uint8_t>> owned(ptr);
-                        std::scoped_lock lock(pool->mutex);
-                        if (pool->free_list.size() < kMaxCpuPoolBuffers)
-                            pool->free_list.push_back(std::move(owned));
-                    });
-            }
-
-            std::mutex mutex;
-            std::vector<std::unique_ptr<std::vector<uint8_t>>> free_list;
-        };
-
         struct PixelBufferUnlockGuard {
             explicit PixelBufferUnlockGuard(CVPixelBufferRef buf) noexcept
                 : buffer(buf) {}
@@ -502,16 +470,7 @@ namespace dcapture::macos::detail {
 
     // Owns SCStream, DCSckStreamOutput, and sample dispatch queue across synchronized or
     // deferred async teardown so resources stay alive until stop/start actually finishes (MEDIUM-4/5).
-    struct StreamResources {
-            enum class Phase : uint8_t
-            {
-                Idle,
-                Starting,
-                Started,
-                Stopping,
-                Stopped,
-            };
-
+    struct StreamResources : StreamLifecycle {
             StreamResources()
                 : stop_pending(std::make_shared<PendingOp>()) {}
 
@@ -593,9 +552,6 @@ namespace dcapture::macos::detail {
                 }
             }
 
-            std::mutex mutex;
-            Phase phase = Phase::Idle;
-            bool cancel_requested = false;
             bool defer_cleanup_to_stop_cb = false;
             bool output_added = false;
             bool cleaned_up = false;
@@ -729,7 +685,8 @@ namespace dcapture::macos::detail {
             : allow_gpu_output_(allow_gpu_output)
             , use_nv12_(use_nv12)
             , active_demand_(initial_demand)
-            , cpu_pool_(allow_gpu_output ? nullptr : std::make_shared<CpuBufferPool>())
+            , cpu_pool_(allow_gpu_output ? nullptr
+                                         : std::make_shared<dcapture::detail::CpuBufferPool>(kMaxCpuPoolBuffers))
             , outstanding_gpu_frames_(allow_gpu_output ? std::make_shared<std::atomic<int>>(0) : nullptr) {
             deferred_logs_.reserve(kMaxDeferredLogs);
         }
@@ -1150,7 +1107,7 @@ namespace dcapture::macos::detail {
         std::atomic<bool> active_demand_{true};
         std::atomic<bool> cpu_refresh_requested_{false};
         std::atomic<bool> gpu_pool_pressure_logged_{false};
-        std::shared_ptr<CpuBufferPool> cpu_pool_;
+        std::shared_ptr<dcapture::detail::CpuBufferPool> cpu_pool_;
         std::shared_ptr<std::atomic<int>> outstanding_gpu_frames_;
 
         mutable std::mutex mutex_;
@@ -1252,7 +1209,7 @@ namespace dcapture::macos {
         Impl(const Impl&) = delete;
         Impl& operator=(const Impl&) = delete;
 
-        void teardown() noexcept {
+        void teardown(bool wait_for_completion = true) noexcept {
             std::shared_ptr<detail::StreamResources> local_res;
             std::shared_ptr<void> local_filter;
             {
@@ -1299,7 +1256,7 @@ namespace dcapture::macos {
             }
 
             @autoreleasepool {
-                detail::stop_and_cleanup_resources(local_res, /*wait_for_completion=*/true, true);
+                detail::stop_and_cleanup_resources(local_res, wait_for_completion, wait_for_completion);
                 local_filter.reset();
             }
         }
@@ -1481,6 +1438,8 @@ namespace dcapture::macos {
             std::shared_ptr<detail::StreamResources> prev_pending;
             {
                 std::scoped_lock lock(lifecycle_mutex_);
+                if (std::exchange(cancel_before_start_, false))
+                    return std::unexpected("ScreenCaptureKit startup was cancelled");
                 my_generation = ++generation_;
                 gpu_active_.store(false, std::memory_order_release);
                 active_demand_.store(initial_demand, std::memory_order_release);
@@ -1493,10 +1452,8 @@ namespace dcapture::macos {
             }
             if (prev_cancel)
                 prev_cancel->cancel();
-            if (prev_pending) {
-                std::scoped_lock lock(prev_pending->mutex);
-                prev_pending->cancel_requested = true;
-            }
+            if (prev_pending)
+                prev_pending->cancel_start();
             if (prev_frames)
                 prev_frames->mark_stopping();
             if (prev_impl)
@@ -1678,8 +1635,9 @@ namespace dcapture::macos {
                 // Register pending resources under lifecycle_mutex_ so a concurrent stop() immediately
                 // propagates cancel_requested into the starting stream state machine.
                 {
-                    std::scoped_lock lock(lifecycle_mutex_);
+                    std::unique_lock lock(lifecycle_mutex_);
                     if (generation_ != my_generation) {
+                        lock.unlock();
                         res->detach_output_and_drain(/*allow_queue_sync=*/true);
                         return std::unexpected("ScreenCaptureKit startup was cancelled");
                     }
@@ -1696,55 +1654,25 @@ namespace dcapture::macos {
                     }
                 } pending_cleanup{*this, res};
 
-                const auto start_pending = std::make_shared<detail::PendingOp>();
-                if (!start_pending->done) {
-                    res->detach_output_and_drain(/*allow_queue_sync=*/true);
-                    return std::unexpected("ScreenCaptureKit: failed to create start semaphore");
-                }
-
-                // Unified start/cancel coordination: if start times out or is cancelled while in flight,
-                // this completion handler issues the single stopCapture and cleans up resources (MEDIUM-4/5).
                 [static_cast<SCStream*>(res->stream) startCaptureWithCompletionHandler:^(NSError* failure) {
                   @autoreleasepool {
-                      bool trigger_late_stop = false;
-                      bool cleanup_on_failure = false;
+                      std::string error;
                       if (failure) {
-                          start_pending->failed = true;
                           try {
-                              start_pending->error = detail::describe_ns_error(failure);
+                              error = detail::describe_ns_error(failure);
                           } catch (...) {
                           }
-                          std::scoped_lock lock(res->mutex);
-                          res->phase = detail::StreamResources::Phase::Stopped;
-                          cleanup_on_failure = res->cancel_requested && !res->cleaned_up;
-                      } else {
-                          std::scoped_lock lock(res->mutex);
-                          if (res->cancel_requested) {
-                              res->phase = detail::StreamResources::Phase::Started;
-                              trigger_late_stop = true;
-                          } else {
-                              res->phase = detail::StreamResources::Phase::Started;
-                          }
                       }
-                      dispatch_semaphore_signal(start_pending->done);
-
-                      if (trigger_late_stop) {
+                      if (res->finish_start(!failure, std::move(error))) {
                           detail::stop_and_cleanup_resources(res, /*wait_for_completion=*/false, false);
-                      } else if (cleanup_on_failure) {
-                          res->detach_output_and_drain(/*allow_queue_sync=*/false);
                       }
                   }
                 }];
 
-                if (!detail::wait_pending(*start_pending)) {
-                    impl->teardown();
-                    return std::unexpected("ScreenCaptureKit did not start in time");
-                }
-                if (start_pending->failed) {
-                    impl->teardown();
-                    return std::unexpected(start_pending->error.empty()
-                                               ? "ScreenCaptureKit did not start"
-                                               : "ScreenCaptureKit did not start: " + start_pending->error);
+                auto started = res->wait_for_start(kDefaultInitDeadline);
+                if (!started) {
+                    impl->teardown(/*wait_for_completion=*/false);
+                    return started;
                 }
 
                 // MEDIUM-3: Commit impl_, frames_, gpu_active_, and reconciled demand atomically
@@ -1762,7 +1690,7 @@ namespace dcapture::macos {
                     }
                 }
                 if (superseded) {
-                    impl->teardown();
+                    impl->teardown(/*wait_for_completion=*/false);
                     return std::unexpected("ScreenCaptureKit startup was cancelled");
                 }
                 return {};
@@ -1770,6 +1698,22 @@ namespace dcapture::macos {
         }
 
         return std::unexpected("ScreenCaptureKit requires macOS 12.3 or later");
+    }
+
+    void SckCaptureBackend::cancel_start() noexcept {
+        std::shared_ptr<PickerCancelToken> picker;
+        std::shared_ptr<detail::StreamResources> pending;
+        {
+            std::scoped_lock lock(lifecycle_mutex_);
+            picker = active_picker_cancel_;
+            pending = pending_resources_;
+            cancel_before_start_ = !picker;
+            ++generation_;
+        }
+        if (pending)
+            pending->cancel_start();
+        if (picker)
+            picker->cancel();
     }
 
     void SckCaptureBackend::stop() noexcept {
@@ -1780,6 +1724,7 @@ namespace dcapture::macos {
         {
             std::scoped_lock lock(lifecycle_mutex_);
             ++generation_;
+            cancel_before_start_ = false;
             gpu_active_.store(false, std::memory_order_release);
             old_frames = std::move(frames_);
             old_impl = std::move(impl_);
@@ -1788,10 +1733,8 @@ namespace dcapture::macos {
         }
         if (old_cancel)
             old_cancel->cancel();
-        if (old_pending) {
-            std::scoped_lock lock(old_pending->mutex);
-            old_pending->cancel_requested = true;
-        }
+        if (old_pending)
+            old_pending->cancel_start();
         if (old_frames)
             old_frames->mark_stopping();
         if (old_impl)

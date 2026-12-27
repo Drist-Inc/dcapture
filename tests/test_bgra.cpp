@@ -1,4 +1,5 @@
 #include "core/bgra.hpp"
+#include "core/cpu_buffer_pool.hpp"
 #include "test_check.hpp"
 
 #include <algorithm>
@@ -15,6 +16,34 @@
 
 namespace {
     using namespace dcapture::detail;
+
+    void buffer_lifetimes() {
+        auto pool = std::make_shared<CpuBufferPool>();
+        auto first = pool->acquire(64);
+        auto scaled = pool->acquire(16);
+        auto* pixels = first->data();
+        auto* small = scaled->data();
+        (*first)[0] = 77;
+        std::shared_ptr<const void> held = first;
+        std::weak_ptr<const void> stale = held;
+        first.reset();
+        auto second = pool->acquire(64);
+        DCAPTURE_CHECK(second->data() != pixels);
+        DCAPTURE_CHECK(pixels[0] == 77);
+        std::thread consumer([frame = std::move(held)]() mutable { frame.reset(); });
+        consumer.join();
+        scaled.reset();
+
+        auto next = pool->acquire(64);
+        DCAPTURE_CHECK(next->data() == pixels);
+        DCAPTURE_CHECK(!stale.lock());
+        DCAPTURE_CHECK(pool->acquire(16)->data() == small);
+        (*next)[0] = 42;
+        std::weak_ptr<CpuBufferPool> retired = pool;
+        pool.reset();
+        DCAPTURE_CHECK(retired.expired());
+        DCAPTURE_CHECK((*next)[0] == 42);
+    }
 
     void cold_start() {
         std::array<BgraRow, 4> selected{};
@@ -112,6 +141,7 @@ namespace {
 
 int main() {
     cold_start();
+    buffer_lifetimes();
     std::vector<uint8_t> input(4 * 16384 + 32);
     fill_pixels(input);
     const auto original = input;

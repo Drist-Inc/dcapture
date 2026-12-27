@@ -65,18 +65,15 @@ struct ScopedWgcFrameCloser final {
       : frame(value) {}
 
   ~ScopedWgcFrameCloser() {
-    if (armed && frame) {
+    if (frame) {
       close_winrt_object(frame);
     }
   }
-
-  void disarm() noexcept { armed = false; }
 
   ScopedWgcFrameCloser(const ScopedWgcFrameCloser &) = delete;
   ScopedWgcFrameCloser &operator=(const ScopedWgcFrameCloser &) = delete;
 
   ComPtr<WGC::IDirect3D11CaptureFrame> &frame;
-  bool armed = true;
 };
 
 struct FrameSignal final {
@@ -333,7 +330,7 @@ struct WgcBackend::Impl final {
   [[nodiscard]] bool is_target_hidden() const noexcept;
 
   PollResult process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured);
-  PollResult output_direct(ComPtr<WGC::IDirect3D11CaptureFrame> captured,
+  PollResult output_direct(ComPtr<WGC::IDirect3D11CaptureFrame> &captured,
                            ComPtr<ID3D11Texture2D> source,
                            const D3D11_TEXTURE2D_DESC &desc, int width,
                            int height, FrameTiming timing);
@@ -805,7 +802,6 @@ WgcBackend::Impl::process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured) {
       surface.Reset();
       close_winrt_object(captured);
       captured.Reset();
-      frame_closer.disarm();
     }
 
     const HRESULT hr = frame_pool->Recreate(direct3d_device.Get(), kPixelFormat,
@@ -908,9 +904,8 @@ WgcBackend::Impl::process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured) {
   case Route::Direct: {
     if (direct_in_flight && direct_in_flight->load(std::memory_order_acquire) <
                                 kMaxDirectInFlight) {
-      frame_closer.disarm();
-      return output_direct(std::move(captured), std::move(source), desc, width,
-                           height, timing);
+      return output_direct(captured, std::move(source), desc, width, height,
+                           timing);
     }
     return output_copy(*source.Get(), desc.Format, width, height, timing);
   }
@@ -925,13 +920,13 @@ WgcBackend::Impl::process_frame(ComPtr<WGC::IDirect3D11CaptureFrame> captured) {
 }
 
 PollResult
-WgcBackend::Impl::output_direct(ComPtr<WGC::IDirect3D11CaptureFrame> captured,
+WgcBackend::Impl::output_direct(ComPtr<WGC::IDirect3D11CaptureFrame> &captured,
                                 ComPtr<ID3D11Texture2D> source,
                                 const D3D11_TEXTURE2D_DESC &desc, int width,
                                 int height, FrameTiming timing) {
   auto lease = std::make_shared<DirectFrameLease>();
   lease->device = device;
-  lease->texture = source;
+  lease->texture = std::move(source);
   lease->capture_frame = std::move(captured);
   lease->in_flight = direct_in_flight;
   if (lease->in_flight) {
@@ -940,7 +935,7 @@ WgcBackend::Impl::output_direct(ComPtr<WGC::IDirect3D11CaptureFrame> captured,
 
   D3d11Surface surf{};
   surf.device = device.Get();
-  surf.texture = source.Get();
+  surf.texture = lease->texture.Get();
   surf.adapter_luid = capture_luid;
   surf.dxgi_format = static_cast<uint32_t>(desc.Format);
   surf.width = static_cast<int>(desc.Width);
@@ -1102,7 +1097,7 @@ PollResult WgcBackend::Impl::output_cpu(ID3D11Texture2D &source, int width,
       return PollResult{PollStatus::Failed, std::nullopt,
                         "WGC CPU scale buffer overflow", false};
     }
-    auto scaled = std::make_shared<std::vector<uint8_t>>(*out_bytes);
+    auto scaled = readback.acquire_buffer(*out_bytes);
     if (!detail::resample_bgra(out_buf->data(), width, height, src_stride,
                                scaled->data(), out_w, out_h, out_stride)) {
       return PollResult{PollStatus::Failed, std::nullopt,
@@ -1160,7 +1155,7 @@ PollResult WgcBackend::Impl::output_composed_gpu(ID3D11Texture2D &source,
       return PollResult{PollStatus::Failed, std::nullopt,
                         "WGC composed GPU scale overflow", false};
     }
-    auto scaled = std::make_shared<std::vector<uint8_t>>(*out_bytes);
+    auto scaled = readback.acquire_buffer(*out_bytes);
     if (!detail::resample_bgra(upload_buf->data(), width, height, src_stride,
                                scaled->data(), upload_w, upload_h,
                                upload_stride)) {

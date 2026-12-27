@@ -324,6 +324,15 @@ namespace {
         DCAPTURE_CHECK(!import_dmabuf_read_sync_file(r.get(), w.get()));
     }
 
+    void test_pipewire_retains_pre_wait_wake() {
+        if (!dcapture::linux_detail::pipewire_runtime_available())
+            return;
+        auto backend = dcapture::linux_detail::make_pipewire_backend();
+        backend->wake();
+        DCAPTURE_CHECK(backend->wait_for_frame(dcapture::Clock::now()));
+        DCAPTURE_CHECK(!backend->wait_for_frame(dcapture::Clock::now()));
+    }
+
     void test_headless_platform_probes() {
         // Smoke tests: must not crash or hang regardless of display/bus availability.
         (void) dcapture::linux_platform::pipewire_runtime_available();
@@ -367,6 +376,7 @@ int main() {
     test_early_release_import_failure_waits_and_closes();
     test_spa_drm_format_mapping();
     test_dmabuf_sync_invalid_fds();
+    test_pipewire_retains_pre_wait_wake();
     test_headless_platform_probes();
     return 0;
 }

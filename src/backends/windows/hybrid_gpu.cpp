@@ -233,7 +233,7 @@ validate_caller_d3d11_device(void *raw_device) {
 }
 
 struct D3d11TexturePool::ReleaseToken final {
-  std::shared_ptr<D3d11TexturePool> pool;
+  std::weak_ptr<D3d11TexturePool> pool;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11Texture2D> texture;
   size_t index = 0;
@@ -241,8 +241,8 @@ struct D3d11TexturePool::ReleaseToken final {
   ~ReleaseToken() {
     texture.Reset();
     device.Reset();
-    if (pool) {
-      pool->release_slot(index);
+    if (auto owner = pool.lock()) {
+      owner->release_slot(index);
     }
   }
 };
@@ -304,8 +304,15 @@ std::optional<D3d11TexturePool::Lease> D3d11TexturePool::acquire() {
     return std::nullopt;
   }
 
-  auto token = std::make_shared<ReleaseToken>();
-  token->pool = shared_from_this();
+  std::shared_ptr<ReleaseToken> token;
+  try {
+    token = std::make_shared<ReleaseToken>();
+  } catch (...) {
+    release_slot(*index);
+    throw;
+  }
+  // Let retired pools free all unleased textures immediately.
+  token->pool = weak_from_this();
   token->device = device_;
   token->texture = slots_[*index];
   token->index = *index;
@@ -361,6 +368,7 @@ StagingReadback::read_bgra(ID3D11Device &device, ID3D11DeviceContext &context,
       0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
   context.CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, &source, 0, &box);
 
+  auto buffer = acquire_buffer(*total_bytes);
   D3D11_MAPPED_SUBRESOURCE mapped{};
   const HRESULT hr = context.Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr) || !mapped.pData) {
@@ -373,12 +381,15 @@ StagingReadback::read_bgra(ID3D11Device &device, ID3D11DeviceContext &context,
         "StagingReadback mapped RowPitch smaller than row width");
   }
 
-  auto buffer = std::make_shared<std::vector<uint8_t>>(*total_bytes);
   const auto *src_bytes = static_cast<const uint8_t *>(mapped.pData);
   uint8_t *dst_bytes = buffer->data();
   const size_t row_bytes = static_cast<size_t>(dst_stride);
   const size_t src_pitch = static_cast<size_t>(mapped.RowPitch);
 
+  if (src_pitch == row_bytes) {
+    std::memcpy(dst_bytes, src_bytes, *total_bytes);
+    return buffer;
+  }
   for (int y = 0; y < height; ++y) {
     std::memcpy(dst_bytes + static_cast<size_t>(y) * row_bytes,
                 src_bytes + static_cast<size_t>(y) * src_pitch, row_bytes);
@@ -387,7 +398,16 @@ StagingReadback::read_bgra(ID3D11Device &device, ID3D11DeviceContext &context,
   return buffer;
 }
 
+std::shared_ptr<std::vector<uint8_t>>
+StagingReadback::acquire_buffer(size_t bytes) {
+  if (!buffers_) {
+    buffers_ = std::make_shared<dcapture::detail::CpuBufferPool>();
+  }
+  return buffers_->acquire(bytes);
+}
+
 void StagingReadback::reset() noexcept {
+  buffers_.reset();
   staging_.Reset();
   width_ = 0;
   height_ = 0;

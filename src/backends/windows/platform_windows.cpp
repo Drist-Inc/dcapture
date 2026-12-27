@@ -27,6 +27,7 @@
 #include <format>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -241,6 +242,7 @@ public:
       auto wgc = std::make_unique<WgcBackend>();
       auto started = wgc->start(config);
       if (started) {
+        std::scoped_lock lock(wake_mutex_);
         active_ = std::move(wgc);
         return {};
       }
@@ -252,6 +254,7 @@ public:
       auto dxgi = std::make_unique<DxgiBackend>();
       auto started = dxgi->start(config);
       if (started) {
+        std::scoped_lock lock(wake_mutex_);
         active_ = std::move(dxgi);
         return {};
       }
@@ -262,6 +265,7 @@ public:
     auto gdi = std::make_unique<GdiBackend>();
     auto started = gdi->start(config);
     if (started) {
+      std::scoped_lock lock(wake_mutex_);
       active_ = std::move(gdi);
       return {};
     }
@@ -274,9 +278,13 @@ public:
   }
 
   void stop() noexcept override {
-    if (active_) {
-      active_->stop();
-      active_.reset();
+    std::unique_ptr<CaptureBackend> old;
+    {
+      std::scoped_lock lock(wake_mutex_);
+      old = std::move(active_);
+    }
+    if (old) {
+      old->stop();
     }
   }
 
@@ -293,6 +301,7 @@ public:
   }
 
   void wake() noexcept override {
+    std::scoped_lock lock(wake_mutex_);
     if (active_) {
       active_->wake();
     }
@@ -309,6 +318,8 @@ public:
   }
 
 private:
+  // Only wake() runs concurrently with backend replacement on the worker.
+  std::mutex wake_mutex_;
   std::unique_ptr<CaptureBackend> active_;
 };
 

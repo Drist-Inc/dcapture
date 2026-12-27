@@ -1,4 +1,5 @@
 #include "dcapture/dcapture.hpp"
+#include "../src/backends/macos/sck_backend.hpp"
 #include "test_check.hpp"
 
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -179,6 +181,15 @@ namespace {
                 return on_start_(idx, config);
             return {};
         }
+
+        void cancel_start() noexcept override {
+            if (on_cancel)
+                on_cancel();
+        }
+        StopFn on_cancel;
+
+        void on_frame_rate_limited() noexcept override { ++rate_limited; }
+        int rate_limited = 0;
 
         void stop() noexcept override {
             stop_count_.fetch_add(1, std::memory_order_acq_rel);
@@ -456,6 +467,7 @@ namespace {
 
         auto waiter = std::make_unique<FakeWaiter>(clock);
         EventSync sync;
+        auto* backend_ptr = backend.get();
         CaptureSession session(make_callbacks(sync), std::move(backend), std::move(waiter), clock);
 
         CaptureConfig cfg;
@@ -469,6 +481,7 @@ namespace {
         const CaptureMetrics m = session.metrics();
         DCAPTURE_CHECK(m.frames_fresh == 1);
         DCAPTURE_CHECK(m.frames_rate_limited == 1);
+        DCAPTURE_CHECK(backend_ptr->rate_limited == 1);
         DCAPTURE_CHECK(m.frames_repeated == 1);
         DCAPTURE_CHECK((sync.frame_widths == std::vector<int>{1111, 1111}));
     }
@@ -1237,6 +1250,96 @@ namespace {
         }
     }
 
+    void test_stop_interrupts_stream_start() {
+        using Lifecycle = macos::detail::StreamLifecycle;
+        for (int blocked_start : {0, 1}) {
+            std::binary_semaphore entered{0};
+            Lifecycle stream;
+            stream.phase = Lifecycle::Phase::Starting;
+            auto backend = std::make_unique<ScriptedBackend>(
+                [](int) { return make_poll_result(PollStatus::DeviceLost); },
+                [&](int index, const CaptureConfig&) -> std::expected<void, std::string> {
+                    if (index != blocked_start)
+                        return {};
+                    entered.release();
+                    auto result = stream.wait_for_start(1min); // Longer than the test timeout: cancellation must wake us.
+                    DCAPTURE_CHECK(!result && result.error().find("cancelled") != std::string::npos);
+                    return result;
+                });
+            backend->on_cancel = [&] { stream.cancel_start(); };
+            CaptureSession session({}, std::move(backend), nullptr, nullptr);
+            std::thread starter([&] {
+                DCAPTURE_CHECK(session.start({}).has_value() == (blocked_start == 1));
+            });
+            DCAPTURE_CHECK(entered.try_acquire_for(kWatchdogTimeout));
+            session.request_refresh();
+            {
+                std::scoped_lock lock(stream.mutex);
+                DCAPTURE_CHECK(!stream.cancel_requested);
+            }
+            session.stop();
+            starter.join();
+            DCAPTURE_CHECK(session.state() == CaptureState::Stopped);
+            DCAPTURE_CHECK(stream.finish_start(true)); // Late success must schedule cleanup.
+        }
+
+        Lifecycle timeout;
+        timeout.phase = Lifecycle::Phase::Starting;
+        DCAPTURE_CHECK(!timeout.wait_for_start(0ms));
+        DCAPTURE_CHECK(timeout.finish_start(false));
+
+        Lifecycle failure;
+        DCAPTURE_CHECK(!failure.finish_start(false, "denied"));
+        const auto result = failure.wait_for_start(0ms);
+        DCAPTURE_CHECK(!result && result.error().find("denied") != std::string::npos);
+
+        Lifecycle success;
+        DCAPTURE_CHECK(!success.finish_start(true));
+        DCAPTURE_CHECK(success.wait_for_start(0ms));
+    }
+
+    void test_stop_precedes_queued_start() {
+        std::binary_semaphore first_started{0}, queued{0}, cancelled{0}, resume_stop{0}, second_started{0};
+        std::atomic<bool> cancel_pending{false};
+        auto backend = std::make_unique<ScriptedBackend>(
+            [](int) { return make_poll_result(PollStatus::Ended); },
+            [&](int index, const CaptureConfig&) -> std::expected<void, std::string> {
+                if (index == 0) {
+                    first_started.release();
+                    DCAPTURE_CHECK(cancelled.try_acquire_for(kWatchdogTimeout));
+                    return std::unexpected("picker cancelled");
+                }
+                second_started.release();
+                if (cancel_pending.exchange(false))
+                    return std::unexpected("stale cancellation");
+                return {};
+            },
+            nullptr, false, [&] { cancel_pending.store(false); });
+        backend->on_cancel = [&] {
+            cancelled.release();
+            // Hold stop() between cancelling the picker and claiming the transition.
+            DCAPTURE_CHECK(resume_stop.try_acquire_for(kWatchdogTimeout));
+            // The first start has failed. A late cancellation must not poison the queued retry.
+            cancel_pending.store(true);
+        };
+        CaptureSession session({}, std::move(backend), nullptr, nullptr);
+        std::thread first([&] { DCAPTURE_CHECK(!session.start({})); });
+        DCAPTURE_CHECK(first_started.try_acquire_for(kWatchdogTimeout));
+        std::thread second([&] {
+            queued.release();
+            DCAPTURE_CHECK(session.start({}));
+        });
+        DCAPTURE_CHECK(queued.try_acquire_for(kWatchdogTimeout));
+        std::thread stopper([&] { session.stop(); });
+        first.join();
+        DCAPTURE_CHECK(!second_started.try_acquire_for(100ms));
+        resume_stop.release();
+        stopper.join();
+        DCAPTURE_CHECK(second_started.try_acquire_for(kWatchdogTimeout));
+        second.join();
+        session.stop();
+    }
+
     // 9. Concurrent stop() / control / metrics stress test (TSan validation).
     void test_session_concurrent_stop_stress() {
         for (int cycle = 0; cycle < 15; ++cycle) {
@@ -1318,6 +1421,8 @@ int main() {
     test_session_idle_heartbeat_pacing_and_early_release_safety();
     test_session_device_lost_ordering_and_terminal_states();
     test_session_reentrancy_and_lifecycle_safety();
+    test_stop_interrupts_stream_start();
+    test_stop_precedes_queued_start();
     test_session_concurrent_stop_stress();
     std::cout << "test_capture_loop: ALL PASSED\n";
     return 0;

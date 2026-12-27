@@ -133,6 +133,7 @@ namespace dcapture {
             mutable std::mutex state_mutex_;
             std::condition_variable transition_cv_;
             bool transitioning_ = false;
+            size_t pending_stops_ = 0;
             std::thread::id transition_owner_{};
 
             CaptureCallbacks callbacks_;
@@ -144,7 +145,8 @@ namespace dcapture {
             std::thread worker_;
             std::thread::id worker_thread_id_{};
             bool worker_running_ = false;
-            bool backend_started_ = false;
+            std::shared_ptr<CaptureBackend> starting_backend_;
+            bool reset_cancelled_start_ = false;
 
             CaptureConfig config_{};
             CaptureState state_ = CaptureState::Stopped;
@@ -187,6 +189,36 @@ namespace dcapture {
                 return stop_requested_;
             }
 
+            std::expected<void, std::string> start_backend(const std::shared_ptr<CaptureBackend>& backend,
+                                                           const CaptureConfig& config) {
+                {
+                    std::scoped_lock lock(state_mutex_);
+                    if (stop_requested_)
+                        return std::unexpected("capture start cancelled by stop()");
+                    starting_backend_ = backend;
+                }
+                struct ClearStarting {
+                    SharedState& state;
+                    ~ClearStarting() {
+                        std::scoped_lock lock(state.state_mutex_);
+                        state.starting_backend_.reset();
+                    }
+                } cleanup{*this};
+                return backend->start(config);
+            }
+
+            void stop_backend(CaptureBackend& backend) noexcept {
+                {
+                    std::scoped_lock lock(state_mutex_);
+                    reset_cancelled_start_ = false;
+                }
+                try {
+                    backend.stop();
+                } catch (...) {
+                    // Ignore backend stop exceptions during teardown.
+                }
+            }
+
             void wake_worker() noexcept {
                 std::shared_ptr<CaptureBackend> backend;
                 std::shared_ptr<CaptureWaiter> waiter;
@@ -223,15 +255,7 @@ namespace dcapture {
                     if (!backend_active)
                         return;
                     backend_active = false;
-                    {
-                        std::scoped_lock lock(state_mutex_);
-                        backend_started_ = false;
-                    }
-                    try {
-                        backend->stop();
-                    } catch (...) {
-                        // Ignore backend stop exceptions during teardown.
-                    }
+                    stop_backend(*backend);
                 };
 
                 try {
@@ -469,6 +493,7 @@ namespace dcapture {
                                             poll_pacer.on_tick(poll_end);
                                             deliver_frame(*result.frame, false, poll_end);
                                         } else {
+                                            backend->on_frame_rate_limited();
                                             std::scoped_lock lock(state_mutex_);
                                             ++metrics_.frames_rate_limited;
                                         }
@@ -537,7 +562,7 @@ namespace dcapture {
                                             std::scoped_lock lock(state_mutex_);
                                             ++metrics_.backend_restarts;
                                         }
-                                        auto restarted = backend->start(config);
+                                        auto restarted = start_backend(backend, config);
                                         if (!restarted.has_value()) {
                                             terminal_failed = true;
                                             terminal_error = restarted.error().empty()
@@ -548,10 +573,6 @@ namespace dcapture {
                                         }
 
                                         backend_active = true;
-                                        {
-                                            std::scoped_lock lock(state_mutex_);
-                                            backend_started_ = true;
-                                        }
 
                                         if (is_cancelled())
                                             break;
@@ -885,6 +906,7 @@ namespace dcapture {
         std::thread stale_worker;
         std::shared_ptr<CaptureBackend> injected_backend;
         bool is_injected = false;
+        bool reset_cancelled_start = false;
         TransitionGuard transition{shared, false};
         {
             std::unique_lock lock(shared->state_mutex_);
@@ -893,7 +915,7 @@ namespace dcapture {
             if (shared->transitioning_ && shared->transition_owner_ == std::this_thread::get_id())
                 return std::unexpected(std::string("recursive CaptureSession::start() is not allowed"));
 
-            shared->transition_cv_.wait(lock, [&] { return !shared->transitioning_; });
+            shared->transition_cv_.wait(lock, [&] { return !shared->transitioning_ && shared->pending_stops_ == 0; });
             if (shared->worker_running_)
                 return std::unexpected(std::string("capture session is already running"));
 
@@ -904,6 +926,7 @@ namespace dcapture {
             stale_worker = std::move(shared->worker_);
             is_injected = shared->injected_backend_;
             injected_backend = shared->backend_;
+            reset_cancelled_start = shared->reset_cancelled_start_;
         }
 
         if (stale_worker.joinable())
@@ -915,13 +938,9 @@ namespace dcapture {
             if (!backend_needs_rollback || !backend)
                 return;
             backend_needs_rollback = false;
-            try {
-                backend->stop();
-            } catch (...) {
-            }
+            shared->stop_backend(*backend);
             std::scoped_lock lock(shared->state_mutex_);
             shared->worker_running_ = false;
-            shared->backend_started_ = false;
             if (!shared->injected_backend_)
                 shared->backend_.reset();
         };
@@ -931,6 +950,9 @@ namespace dcapture {
                 backend = std::move(injected_backend);
                 if (!backend)
                     return std::unexpected(std::string("injected capture backend is null"));
+                // Reset before publishing the new attempt so its own cancellation cannot be lost.
+                if (reset_cancelled_start)
+                    shared->stop_backend(*backend);
             } else {
                 auto created = create_platform_backend(config);
                 if (!created.has_value())
@@ -948,10 +970,10 @@ namespace dcapture {
                 normalized.idle_repeat_every = kDefaultIdleRepeatEvery;
 
             // Run backend startup and property queries outside all locks.
-            auto started = backend->start(normalized);
+            auto started = shared->start_backend(backend, normalized);
             if (!started.has_value()) {
                 std::scoped_lock lock(shared->state_mutex_);
-                shared->state_ = CaptureState::Failed;
+                shared->state_ = shared->stop_requested_ ? CaptureState::Stopped : CaptureState::Failed;
                 return std::unexpected(std::move(started.error()));
             }
             backend_needs_rollback = true;
@@ -975,7 +997,6 @@ namespace dcapture {
                     shared->state_ = CaptureState::Stopped;
                 } else {
                     shared->backend_ = backend;
-                    shared->backend_started_ = true;
                     shared->config_ = normalized;
                     shared->state_ = CaptureState::Running;
                     shared->desired_demand_ = normalized.initial_demand;
@@ -1040,6 +1061,7 @@ namespace dcapture {
     void CaptureSession::stop() noexcept {
         auto shared = impl_->shared;
 
+        std::shared_ptr<CaptureBackend> starting;
         bool skip_wait_for_transition = false;
         {
             std::scoped_lock lock(shared->state_mutex_);
@@ -1047,8 +1069,21 @@ namespace dcapture {
             const bool on_transition_owner =
                 shared->transitioning_ && (shared->transition_owner_ == std::this_thread::get_id());
             skip_wait_for_transition = on_worker || on_transition_owner;
+            // Reserve the transition before cancellation wakes a starter and its queued successors.
+            if (!skip_wait_for_transition)
+                ++shared->pending_stops_;
             shared->stop_requested_ = true;
+            starting = std::move(shared->starting_backend_);
             ++shared->control_revision_;
+        }
+        // Unblock an interactive picker before waiting for the transition or joining a restart.
+        if (starting) {
+            starting->cancel_start();
+            // The attempt may have failed or rolled back before cancel_start() reached the backend.
+            if (shared->injected_backend_) {
+                std::scoped_lock lock(shared->state_mutex_);
+                shared->reset_cancelled_start_ = true;
+            }
         }
         shared->wake_worker();
 
@@ -1062,6 +1097,7 @@ namespace dcapture {
         {
             std::unique_lock lock(shared->state_mutex_);
             shared->transition_cv_.wait(lock, [&] { return !shared->transitioning_; });
+            --shared->pending_stops_;
             shared->transitioning_ = true;
             shared->transition_owner_ = std::this_thread::get_id();
             shared->stop_requested_ = true;

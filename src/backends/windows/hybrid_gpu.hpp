@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 
+#include "core/cpu_buffer_pool.hpp"
 #include "dcapture/frame.hpp"
 #include "dcapture/pacing.hpp"
 #include "dcapture/types.hpp"
@@ -98,10 +99,12 @@ public:
   read_bgra(ID3D11Device &device, ID3D11DeviceContext &context,
             ID3D11Texture2D &source, int width, int height);
 
+  [[nodiscard]] std::shared_ptr<std::vector<uint8_t>> acquire_buffer(size_t bytes);
   void reset() noexcept;
 
 private:
   Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
+  std::shared_ptr<dcapture::detail::CpuBufferPool> buffers_;
   int width_ = 0;
   int height_ = 0;
 };

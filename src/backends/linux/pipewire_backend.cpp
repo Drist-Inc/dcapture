@@ -1,6 +1,7 @@
 #include "pipewire_backend.hpp"
 
 #include "core/bgra.hpp"
+#include "core/cpu_buffer_pool.hpp"
 #include "explicit_sync.hpp"
 #include "portal_dbus.hpp"
 
@@ -256,7 +257,6 @@ namespace dcapture::linux_detail {
 
 #if DCAPTURE_HAVE_PIPEWIRE_HEADERS
         constexpr size_t kPodBufferBytes = 16384;
-        constexpr size_t kCpuPoolSlots = 4;
         constexpr int kDefaultStreamBuffers = 8;
         constexpr int kMinStreamBuffers = 2;
         constexpr int kMaxStreamBuffers = 16;
@@ -353,27 +353,6 @@ namespace dcapture::linux_detail {
         int64_t monotonic_now_us() noexcept {
             return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
         }
-
-        class CpuBufferPool final {
-        public:
-            std::shared_ptr<std::vector<uint8_t>> acquire(size_t bytes) {
-                std::scoped_lock lock(mutex_);
-                for (auto& slot : slots_) {
-                    if (slot && slot.use_count() == 1) {
-                        slot->resize(bytes);
-                        return slot;
-                    }
-                }
-                auto created = std::make_shared<std::vector<uint8_t>>(bytes);
-                if (slots_.size() < kCpuPoolSlots)
-                    slots_.push_back(created);
-                return created;
-            }
-
-        private:
-            std::mutex mutex_;
-            std::vector<std::shared_ptr<std::vector<uint8_t>>> slots_;
-        };
 
         [[nodiscard]] bool pod_builder_overflowed(const spa_pod_builder* builder) noexcept {
             return !builder || builder->state.offset > builder->size;
@@ -472,6 +451,7 @@ namespace dcapture::linux_detail {
             std::vector<uint64_t> pending_sync_failures;
 
             // Only accessed on the PipeWire loop thread (under loop serialization).
+            std::vector<PendingBufferReturn> return_batch;
             uint64_t next_registration_id = 0;
             std::unordered_map<pw_buffer*, uint64_t> live_buffers;
 
@@ -524,16 +504,16 @@ namespace dcapture::linux_detail {
             }
 
             void drain_returns_on_loop_thread() noexcept {
-                std::vector<PendingBufferReturn> to_return;
+                return_batch.clear();
                 {
                     std::scoped_lock lock(return_mutex);
                     if (closed)
                         return;
-                    to_return.swap(pending_returns);
+                    return_batch.swap(pending_returns);
                 }
                 if (!pw || !stream)
                     return;
-                for (const auto& item : to_return) {
+                for (const auto& item : return_batch) {
                     const auto it = live_buffers.find(item.buffer);
                     if (it != live_buffers.end() && it->second == item.registration_id) {
                         (void) pw->stream_queue_buffer(stream, item.buffer);
@@ -580,14 +560,11 @@ namespace dcapture::linux_detail {
             }
 
             [[nodiscard]] std::expected<void, std::string> start(const CaptureConfig& config) override {
-                if (start_cancelled_.load(std::memory_order_acquire))
+                if (start_cancelled_.exchange(false, std::memory_order_acq_rel))
                     return std::unexpected("PipeWire capture startup cancelled");
 
                 std::scoped_lock lifecycle(lifecycle_mutex_);
                 teardown_locked();
-
-                if (start_cancelled_.load(std::memory_order_acquire))
-                    return std::unexpected("PipeWire capture startup cancelled");
 
                 const PipeWireLib* pw = pipewire_lib();
                 if (!pw)
@@ -598,7 +575,7 @@ namespace dcapture::linux_detail {
                 stopping_.store(false, std::memory_order_release);
                 // Re-check start_cancelled_ after clearing stopping_ so a concurrent cancel_start()
                 // is never lost before entering the Portal picker.
-                if (start_cancelled_.load(std::memory_order_acquire)) {
+                if (start_cancelled_.exchange(false, std::memory_order_acq_rel)) {
                     stopping_.store(true, std::memory_order_release);
                     return std::unexpected("PipeWire capture startup cancelled");
                 }
@@ -624,6 +601,7 @@ namespace dcapture::linux_detail {
                     std::scoped_lock lock(frame_mutex_);
                     latest_frame_.reset();
                     stream_error_.clear();
+                    reconnect_warning_.clear();
                     fallback_deadline_ = TimePoint{};
                 }
 
@@ -637,6 +615,7 @@ namespace dcapture::linux_detail {
                 };
 
                 auto portal_res = portal_.start(portal_opts);
+                start_cancelled_.store(false, std::memory_order_release);
                 if (!portal_res) {
                     return std::unexpected(portal_res.error().message);
                 }
@@ -719,6 +698,7 @@ namespace dcapture::linux_detail {
 
                 std::scoped_lock lifecycle(lifecycle_mutex_);
                 teardown_locked();
+                start_cancelled_.store(false, std::memory_order_release);
             }
 
             [[nodiscard]] PollResult poll() override {
@@ -758,13 +738,22 @@ namespace dcapture::linux_detail {
 
                 std::optional<CapturedFrame> frame;
                 std::string error_msg;
+                std::string warning;
                 bool fell_back = false;
                 {
                     std::scoped_lock lock(frame_mutex_);
                     frame = std::move(latest_frame_);
                     latest_frame_.reset();
                     error_msg = stream_error_;
+                    warning.swap(reconnect_warning_);
                     fell_back = fell_back_to_cpu_.exchange(false, std::memory_order_acq_rel);
+                }
+                // User logging may stop the session and join the PipeWire loop.
+                if (!warning.empty()) {
+                    try {
+                        log_message(LogLevel::Warning, warning);
+                    } catch (...) {
+                    }
                 }
                 result.fell_back_to_cpu = fell_back;
 
@@ -792,19 +781,19 @@ namespace dcapture::linux_detail {
 
             bool wait_for_frame(TimePoint deadline) noexcept override {
                 std::unique_lock lock(frame_mutex_);
-                const uint64_t seen_wake = wake_count_;
-                const bool woken = frame_cv_.wait_until(lock, deadline, [this, seen_wake] {
+                const bool woken = frame_cv_.wait_until(lock, deadline, [this] {
                     return latest_frame_.has_value() || stopping_.load(std::memory_order_acquire) ||
                            stream_ended_.load(std::memory_order_acquire) || !stream_error_.empty() ||
-                           wake_count_ != seen_wake;
+                           wake_requested_;
                 });
+                wake_requested_ = false;
                 return woken;
             }
 
             void wake() noexcept override {
                 {
                     std::scoped_lock lock(frame_mutex_);
-                    ++wake_count_;
+                    wake_requested_ = true;
                 }
                 frame_cv_.notify_one();
             }
@@ -1139,10 +1128,10 @@ namespace dcapture::linux_detail {
                             if (self->portal_node_id_ != 0 &&
                                 self->stream_recovery_attempts_.fetch_add(1, std::memory_order_acq_rel) <
                                     kMaxStreamRecoveryAttempts) {
-                                log_message(LogLevel::Warning,
-                                            std::string("PipeWireCaptureBackend: stream error (") +
-                                                (error ? error : "unknown") + "); reconnecting stream");
                                 self->schedule_stream_reconnect();
+                                std::scoped_lock lock(self->frame_mutex_);
+                                self->reconnect_warning_ = std::string("PipeWireCaptureBackend: stream error (") +
+                                                           (error ? error : "unknown") + "); reconnecting stream";
                                 return;
                             }
                             self->fallback_pending_.store(false, std::memory_order_release);
@@ -1642,7 +1631,7 @@ namespace dcapture::linux_detail {
                     return;
                 }
 
-                auto dst_buf = cpu_pool_.acquire(static_cast<size_t>(dst_total_u64));
+                auto dst_buf = cpu_pool_->acquire(static_cast<size_t>(dst_total_u64));
                 const auto convert = detail::bgra_row(is_rgb_order_spa_format(video_info_.format),
                                                       is_opaque_spa_format(video_info_.format));
 
@@ -1710,7 +1699,7 @@ namespace dcapture::linux_detail {
             bool negotiated_dmabuf_ = false;
             uint64_t negotiated_modifier_ = DRM_FORMAT_MOD_INVALID;
 
-            CpuBufferPool cpu_pool_;
+            std::shared_ptr<detail::CpuBufferPool> cpu_pool_ = std::make_shared<detail::CpuBufferPool>();
 
             mutable std::mutex meta_mutex_;
             std::string restore_token_;
@@ -1719,8 +1708,9 @@ namespace dcapture::linux_detail {
             std::condition_variable frame_cv_;
             std::optional<CapturedFrame> latest_frame_;
             std::string stream_error_;
+            std::string reconnect_warning_;
             TimePoint fallback_deadline_{};
-            uint64_t wake_count_ = 0;
+            bool wake_requested_ = false;
 
             std::atomic<bool> start_cancelled_{false};
             std::atomic<bool> stopping_{false};

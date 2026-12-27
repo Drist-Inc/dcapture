@@ -73,6 +73,8 @@ namespace dcapture {
         [[nodiscard]] virtual bool is_target_hidden() const noexcept { return false; }
         // Optional XDG Portal restore token produced during start().
         [[nodiscard]] virtual std::string restore_token() const { return {}; }
+        // Called on the polling thread so damage-driven backends can retry an unpublished update.
+        virtual void on_frame_rate_limited() noexcept {}
     };
 
     [[nodiscard]] std::shared_ptr<CaptureClock> make_steady_clock();

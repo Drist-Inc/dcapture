@@ -1,6 +1,7 @@
 #include "x11_backend.hpp"
 
 #include "core/bgra.hpp"
+#include "core/cpu_buffer_pool.hpp"
 
 #ifndef DCAPTURE_HAVE_X11_HEADERS
 #if __has_include(<X11/Xlib.h>) && __has_include(<X11/Xatom.h>) && __has_include(<X11/Xutil.h>)
@@ -58,6 +59,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -66,8 +68,6 @@
 
 namespace dcapture::linux_detail {
     namespace {
-
-        constexpr size_t kX11CpuPoolSlots = 4;
 
         // Inline XRes 1.2 ABI definitions so we do not require libXRes headers at compile time.
         struct XResClientIdSpecLocal {
@@ -448,27 +448,6 @@ namespace dcapture::linux_detail {
         int64_t monotonic_now_us() noexcept {
             return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
         }
-
-        class X11BufferPool final {
-        public:
-            std::shared_ptr<std::vector<uint8_t>> acquire(size_t bytes) {
-                std::scoped_lock lock(mutex_);
-                for (auto& slot : slots_) {
-                    if (slot && slot.use_count() == 1) {
-                        slot->resize(bytes);
-                        return slot;
-                    }
-                }
-                auto buf = std::make_shared<std::vector<uint8_t>>(bytes);
-                if (slots_.size() < kX11CpuPoolSlots)
-                    slots_.push_back(buf);
-                return buf;
-            }
-
-        private:
-            std::mutex mutex_;
-            std::vector<std::shared_ptr<std::vector<uint8_t>>> slots_;
-        };
 
         struct ChannelLayout {
             unsigned long mask = 0;
@@ -954,7 +933,7 @@ namespace dcapture::linux_detail {
         };
 #endif
 
-        DesktopThumbnail scale_bgra_thumbnail(const std::vector<uint8_t>& src,
+        DesktopThumbnail scale_bgra_thumbnail(const uint8_t* src,
                                               int src_w,
                                               int src_h,
                                               int src_stride,
@@ -974,14 +953,14 @@ namespace dcapture::linux_detail {
             thumb.bgra.resize(static_cast<size_t>(thumb.stride) * static_cast<size_t>(thumb.height));
 
             if (target.width == src_w && target.height == src_h && thumb.stride == src_stride) {
-                std::memcpy(thumb.bgra.data(), src.data(), thumb.bgra.size());
+                std::memcpy(thumb.bgra.data(), src, thumb.bgra.size());
                 return thumb;
             }
 
             for (int y = 0; y < target.height; ++y) {
                 const int sy = std::min(src_h - 1,
                                         static_cast<int>((static_cast<int64_t>(y) * src_h) / target.height));
-                const uint8_t* src_row = src.data() + static_cast<size_t>(sy) * static_cast<size_t>(src_stride);
+                const uint8_t* src_row = src + static_cast<size_t>(sy) * static_cast<size_t>(src_stride);
                 uint8_t* dst_row = thumb.bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(thumb.stride);
                 for (int x = 0; x < target.width; ++x) {
                     const int sx = std::min(src_w - 1,
@@ -1015,7 +994,7 @@ namespace dcapture::linux_detail {
                 display_ = std::move(dpy);
                 config_ = config;
                 sequence_ = 0;
-                has_captured_first_ = false;
+                dirty_ = true;
                 window_destroyed_ = false;
                 pixmap_invalidated_ = false;
                 target_hidden_.store(false, std::memory_order_release);
@@ -1092,9 +1071,9 @@ namespace dcapture::linux_detail {
                 display_.reset();
                 target_window_ = None;
                 capture_bounds_ = {};
-                pixmap_width_ = 0;
-                pixmap_height_ = 0;
-                has_captured_first_ = false;
+                window_width_ = 0;
+                window_height_ = 0;
+                dirty_ = true;
                 window_destroyed_ = false;
                 pixmap_invalidated_ = false;
                 target_hidden_.store(false, std::memory_order_release);
@@ -1110,6 +1089,9 @@ namespace dcapture::linux_detail {
                     };
                 }
 
+                // XDamageSubtract rearms notifications. Keep the update pending through failed reads.
+                if (consume_events())
+                    dirty_ = true;
                 switch (config_.kind) {
                     case SourceKind::Screen:
                     case SourceKind::Portal:
@@ -1125,6 +1107,8 @@ namespace dcapture::linux_detail {
                     .fell_back_to_cpu = false,
                 };
             }
+
+            void on_frame_rate_limited() noexcept override { dirty_ = true; }
 
             [[nodiscard]] bool is_target_hidden() const noexcept override {
                 return target_hidden_.load(std::memory_order_acquire);
@@ -1171,20 +1155,6 @@ namespace dcapture::linux_detail {
                         damage_ = xdamage->create(display_.get(), target_window_, XDamageReportNonEmpty);
                         if (trap.finish() != 0)
                             damage_ = None;
-                    }
-                }
-#endif
-
-#if DCAPTURE_HAVE_XSHM_HEADER
-                if (shm_supported_) {
-                    if (const XExtLib* xext = xext_lib()) {
-                        (void) shm_.create(*x11_,
-                                           *xext,
-                                           display_.get(),
-                                           x11_->default_visual(display_.get(), screen_index_),
-                                           static_cast<unsigned int>(x11_->default_depth(display_.get(), screen_index_)),
-                                           capture_bounds_.width,
-                                           capture_bounds_.height);
                     }
                 }
 #endif
@@ -1284,9 +1254,32 @@ namespace dcapture::linux_detail {
 #endif
             }
 
+#if DCAPTURE_HAVE_XSHM_HEADER
+            XImage* read_shm(Drawable drawable, Visual* visual, int depth, int x, int y, int w, int h) noexcept {
+                if (!shm_supported_)
+                    return nullptr;
+                const auto* xext = xext_lib();
+                if (!shm_.attached || shm_.width != w || shm_.height != h) {
+                    if (!shm_.create(*x11_, *xext, display_.get(), visual, static_cast<unsigned int>(depth), w, h)) {
+                        shm_supported_ = false;
+                        return nullptr;
+                    }
+                }
+                X11ErrorTrap trap(*x11_, display_.get());
+                const Bool ok = xext->shm_get_image(display_.get(), drawable, shm_.image, x, y, AllPlanes);
+                const auto error = trap.finish();
+                if (error == 0 && ok != 0)
+                    return shm_.image;
+
+                // A resize can invalidate the drawable without disabling shared memory.
+                shm_.destroy();
+                shm_supported_ = error == BadMatch || error == BadDrawable || error == BadWindow;
+                return nullptr;
+            }
+#endif
+
             PollResult poll_screen() {
-                const bool damaged = consume_events();
-                if (has_captured_first_ && !damaged) {
+                if (!dirty_) {
                     return PollResult{
                         .status = PollStatus::NoFrame,
                         .frame = std::nullopt,
@@ -1323,17 +1316,9 @@ namespace dcapture::linux_detail {
                 const int64_t ts_us = monotonic_now_us();
 
 #if DCAPTURE_HAVE_XSHM_HEADER
-                if (shm_.attached && shm_.image && shm_.width == w && shm_.height == h) {
-                    if (const XExtLib* xext = xext_lib()) {
-                        X11ErrorTrap trap(*x11_, display_.get());
-                        const Bool ok = xext->shm_get_image(display_.get(), target_window_, shm_.image, x, y, AllPlanes);
-                        if (trap.finish() == 0 && ok != 0) {
-                            return build_frame_from_ximage(shm_.image, default_visual, ts_us);
-                        }
-                        // SHM read failed; fall back cleanly to XGetImage.
-                        shm_.destroy();
-                    }
-                }
+                if (auto* shared = read_shm(target_window_, default_visual,
+                                            x11_->default_depth(display_.get(), screen_index_), x, y, w, h))
+                    return build_frame_from_ximage(shared, default_visual, ts_us);
 #endif
 
                 X11ErrorTrap trap(*x11_, display_.get());
@@ -1355,9 +1340,8 @@ namespace dcapture::linux_detail {
                     };
                 }
 
-                PollResult res = build_frame_from_ximage(image, default_visual, ts_us);
-                destroy_ximage(image);
-                return res;
+                const std::unique_ptr<XImage, decltype(&destroy_ximage)> owned(image, destroy_ximage);
+                return build_frame_from_ximage(owned.get(), default_visual, ts_us);
             }
 
             void reset_named_pixmap() noexcept {
@@ -1367,12 +1351,11 @@ namespace dcapture::linux_detail {
                     (void) trap.finish();
                 }
                 named_pixmap_ = None;
-                pixmap_width_ = 0;
-                pixmap_height_ = 0;
+                window_width_ = 0;
+                window_height_ = 0;
             }
 
             PollResult poll_window() {
-                const bool damaged = consume_events();
                 if (window_destroyed_) {
                     reset_named_pixmap();
                     return PollResult{
@@ -1420,10 +1403,12 @@ namespace dcapture::linux_detail {
                 }
 
                 const bool was_hidden = target_hidden_.exchange(false, std::memory_order_acq_rel);
-                const bool resized = (attrs.width != pixmap_width_ || attrs.height != pixmap_height_);
+                const bool resized = (attrs.width != window_width_ || attrs.height != window_height_);
                 const bool reacquire_pixmap = std::exchange(pixmap_invalidated_, false) || resized || was_hidden;
 
-                if (has_captured_first_ && !reacquire_pixmap && !damaged) {
+                if (reacquire_pixmap)
+                    dirty_ = true;
+                if (!dirty_) {
                     return PollResult{
                         .status = PollStatus::NoFrame,
                         .frame = std::nullopt,
@@ -1442,8 +1427,6 @@ namespace dcapture::linux_detail {
                             Pixmap pm = xcomp->name_window_pixmap(display_.get(), target_window_);
                             if (trap.finish() == 0 && pm != None) {
                                 named_pixmap_ = pm;
-                                pixmap_width_ = attrs.width;
-                                pixmap_height_ = attrs.height;
                             }
                         }
                     }
@@ -1453,6 +1436,10 @@ namespace dcapture::linux_detail {
 #endif
 
                 const int64_t ts_us = monotonic_now_us();
+#if DCAPTURE_HAVE_XSHM_HEADER
+                if (auto* shared = read_shm(source_drawable, attrs.visual, attrs.depth, 0, 0, attrs.width, attrs.height))
+                    return build_frame_from_ximage(shared, attrs.visual, ts_us);
+#endif
                 XImage* image = nullptr;
                 unsigned char err = 0;
                 for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1502,8 +1489,6 @@ namespace dcapture::linux_detail {
                             Pixmap pm = xcomp->name_window_pixmap(display_.get(), target_window_);
                             if (pm_trap.finish() == 0 && pm != None) {
                                 named_pixmap_ = pm;
-                                pixmap_width_ = attrs.width;
-                                pixmap_height_ = attrs.height;
                                 source_drawable = named_pixmap_;
                                 pixmap_invalidated_ = false;
                             }
@@ -1521,9 +1506,8 @@ namespace dcapture::linux_detail {
                     };
                 }
 
-                PollResult res = build_frame_from_ximage(image, attrs.visual, ts_us);
-                destroy_ximage(image);
-                return res;
+                const std::unique_ptr<XImage, decltype(&destroy_ximage)> owned(image, destroy_ximage);
+                return build_frame_from_ximage(owned.get(), attrs.visual, ts_us);
             }
 
             PollResult build_frame_from_ximage(const XImage* image,
@@ -1550,7 +1534,7 @@ namespace dcapture::linux_detail {
                     };
                 }
 
-                auto buffer = pool_.acquire(static_cast<size_t>(bytes_u64));
+                auto buffer = pool_->acquire(static_cast<size_t>(bytes_u64));
                 int stride = 0;
                 if (!convert_ximage_to_bgra(image, fallback_visual, *buffer, stride)) {
                     return PollResult{
@@ -1561,7 +1545,12 @@ namespace dcapture::linux_detail {
                     };
                 }
 
-                has_captured_first_ = true;
+                // XDamage can skip unchanged windows even when XComposite is unavailable.
+                if (config_.kind == SourceKind::Window) {
+                    window_width_ = image->width;
+                    window_height_ = image->height;
+                }
+                dirty_ = false;
                 CapturedFrame frame{};
                 frame.surface = CpuBgraSurface{
                     .data = buffer->data(),
@@ -1609,15 +1598,15 @@ namespace dcapture::linux_detail {
             bool redirected_window_ = false;
 #endif
             Pixmap named_pixmap_ = None;
-            int pixmap_width_ = 0;
-            int pixmap_height_ = 0;
+            int window_width_ = 0;
+            int window_height_ = 0;
 
-            bool has_captured_first_ = false;
+            bool dirty_ = true;
             bool window_destroyed_ = false;
             bool pixmap_invalidated_ = false;
             uint64_t sequence_ = 0;
             std::atomic<bool> target_hidden_{false};
-            X11BufferPool pool_;
+            std::shared_ptr<detail::CpuBufferPool> pool_ = std::make_shared<detail::CpuBufferPool>();
         };
 
     } // namespace
@@ -1750,9 +1739,7 @@ namespace dcapture::linux_detail {
             return std::unexpected("unexpected non-CPU X11 thumbnail surface");
         }
 
-        const size_t bytes = static_cast<size_t>(cpu->stride) * static_cast<size_t>(cpu->height);
-        std::vector<uint8_t> raw(cpu->data, cpu->data + bytes);
-        return scale_bgra_thumbnail(raw, cpu->width, cpu->height, cpu->stride, max_size);
+        return scale_bgra_thumbnail(cpu->data, cpu->width, cpu->height, cpu->stride, max_size);
     }
 
 } // namespace dcapture::linux_detail

@@ -306,9 +306,7 @@ struct DxgiBackend::Impl final {
   PollResult poll();
 
   PointerUpdateResult update_pointer(const DXGI_OUTDUPL_FRAME_INFO &info);
-  PollResult publish_processed_bgra(const std::vector<uint8_t> &clean_bgra,
-                                    int logical_w, int logical_h,
-                                    FrameTiming timing);
+  PollResult publish_processed_bgra(FrameTiming timing);
   PollResult publish_gpu_texture(ID3D11Texture2D &desktop_texture,
                                  DXGI_FORMAT format, int width, int height,
                                  FrameSize target, FrameTiming timing);
@@ -331,7 +329,7 @@ struct DxgiBackend::Impl final {
   HybridGpuBridge hybrid_bridge;
 
   PointerState pointer;
-  std::vector<uint8_t> cached_desktop_bgra;
+  std::shared_ptr<std::vector<uint8_t>> cached_desktop_bgra;
   int cached_desktop_w = 0;
   int cached_desktop_h = 0;
 };
@@ -450,7 +448,7 @@ void DxgiBackend::Impl::stop() noexcept {
   context.Reset();
   device.Reset();
   pointer = {};
-  cached_desktop_bgra.clear();
+  cached_desktop_bgra.reset();
   cached_desktop_w = 0;
   cached_desktop_h = 0;
   capture_luid = 0;
@@ -462,7 +460,7 @@ void DxgiBackend::Impl::stop() noexcept {
 PointerUpdateResult
 DxgiBackend::Impl::update_pointer(const DXGI_OUTDUPL_FRAME_INFO &info) {
   PointerUpdateResult result{};
-  if (info.LastMouseUpdateTime.QuadPart == 0) {
+  if (!config.windows.capture_cursor || info.LastMouseUpdateTime.QuadPart == 0) {
     return result;
   }
 
@@ -538,19 +536,22 @@ DxgiBackend::Impl::update_pointer(const DXGI_OUTDUPL_FRAME_INFO &info) {
   return result;
 }
 
-PollResult DxgiBackend::Impl::publish_processed_bgra(
-    const std::vector<uint8_t> &clean_bgra, int logical_w, int logical_h,
-    FrameTiming timing) {
+PollResult DxgiBackend::Impl::publish_processed_bgra(FrameTiming timing) {
+  const auto &clean_bgra = cached_desktop_bgra;
+  const int logical_w = cached_desktop_w;
+  const int logical_h = cached_desktop_h;
   const int src_stride = logical_w * 4;
   const auto src_bytes = checked_bgra_bytes(logical_w, logical_h, src_stride);
-  if (!src_bytes || clean_bgra.size() < *src_bytes) {
+  if (!src_bytes || !clean_bgra || clean_bgra->size() < *src_bytes) {
     return PollResult{PollStatus::Failed, std::nullopt,
                       "DXGI processed buffer size mismatch", false};
   }
 
-  auto working = std::make_shared<std::vector<uint8_t>>(
-      clean_bgra.begin(), clean_bgra.begin() + *src_bytes);
+  auto working = clean_bgra;
   if (config.windows.capture_cursor && pointer.visible && pointer.has_shape) {
+    // Keep the clean desktop intact for pointer-only updates.
+    working = readback.acquire_buffer(*src_bytes);
+    std::memcpy(working->data(), clean_bgra->data(), *src_bytes);
     blend_dxgi_pointer_bgra(working->data(), logical_w, logical_h, src_stride,
                             pointer);
   }
@@ -575,7 +576,7 @@ PollResult DxgiBackend::Impl::publish_processed_bgra(
       return PollResult{PollStatus::Failed, std::nullopt,
                         "DXGI scaled buffer overflow", false};
     }
-    auto scaled = std::make_shared<std::vector<uint8_t>>(*out_bytes);
+    auto scaled = readback.acquire_buffer(*out_bytes);
     if (!detail::resample_bgra(working->data(), logical_w, logical_h,
                                src_stride, scaled->data(), out_w, out_h,
                                out_stride)) {
@@ -817,7 +818,7 @@ PollResult DxgiBackend::Impl::poll() {
     return PollResult{PollStatus::DeviceLost, std::nullopt,
                       detail::describe_hr("AcquireNextFrame", hr), false};
   }
-  if (FAILED(hr) || !desktop_resource) {
+  if (FAILED(hr)) {
     return PollResult{PollStatus::Failed, std::nullopt,
                       detail::describe_hr("AcquireNextFrame", hr), false};
   }
@@ -825,6 +826,10 @@ PollResult DxgiBackend::Impl::poll() {
   // ReleaseFrame MUST be called before returning from poll() on every path
   // after AcquireNextFrame succeeds.
   const ScopedReleaseFrame release_guard(duplication.Get());
+  if (!desktop_resource) {
+    return PollResult{PollStatus::Failed, std::nullopt,
+                      "AcquireNextFrame returned no resource", false};
+  }
 
   const PointerUpdateResult ptr_update = update_pointer(frame_info);
   if (ptr_update.device_lost) {
@@ -881,7 +886,8 @@ PollResult DxgiBackend::Impl::poll() {
       !gpu_output || rotated || composite_pointer || (!desktop_updated);
 
   if (need_cpu_pipeline) {
-    if (desktop_updated || cached_desktop_bgra.empty()) {
+    if (desktop_updated || !cached_desktop_bgra) {
+      cached_desktop_bgra.reset();
       auto raw_bgra = readback.read_bgra(*device.Get(), *context.Get(),
                                          *desktop_texture.Get(), raw_w, raw_h);
       if (!raw_bgra) {
@@ -890,25 +896,26 @@ PollResult DxgiBackend::Impl::poll() {
                           std::nullopt, raw_bgra.error(), false};
       }
       if (rotated) {
+        auto rotated_bgra = readback.acquire_buffer((*raw_bgra)->size());
         if (!rotate_bgra((*raw_bgra)->data(), raw_w, raw_h, rotation,
-                         cached_desktop_bgra, cached_desktop_w,
+                         *rotated_bgra, cached_desktop_w,
                          cached_desktop_h)) {
           return PollResult{PollStatus::Failed, std::nullopt,
                             "DXGI rotation failed", false};
         }
+        cached_desktop_bgra = std::move(rotated_bgra);
       } else {
-        cached_desktop_bgra = std::move(**raw_bgra);
+        cached_desktop_bgra = std::move(*raw_bgra);
         cached_desktop_w = raw_w;
         cached_desktop_h = raw_h;
       }
     }
-    return publish_processed_bgra(cached_desktop_bgra, cached_desktop_w,
-                                  cached_desktop_h, timing);
+    return publish_processed_bgra(timing);
   }
 
   // Pure GPU zero-CPU-copy path (unrotated display, no separate software cursor
   // overlay required).
-  cached_desktop_bgra.clear();
+  cached_desktop_bgra.reset();
   cached_desktop_w = 0;
   cached_desktop_h = 0;
 

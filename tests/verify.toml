@@ -1,0 +1,36 @@
+# Declarative binary ISA purity policy for dcapture BGRA kernels (consumed by simd-verify).
+
+[x86_64]
+
+[[x86_64.tu]]
+match = "bgra_avx512"
+required = true
+require = ["evex", "avx512bw", "vzeroupper"]
+forbid = ["avx512dq", "bmi"]
+require_asm_regex = ['\bvpshufb\b.*zmm']
+
+[[x86_64.tu]]
+match = "bgra_avx2"
+required = true
+require = ["vzeroupper"]
+forbid = ["evex", "avx512bw", "avx512dq", "bmi"]
+require_asm_regex = ['\bvpshufb\b.*ymm']
+
+[[x86_64.tu]]
+match = "bgra_sse41"
+required = true
+forbid = ["vex", "evex", "bmi"]
+require_mnemonics = ["pshufb"]
+
+[[x86_64.tu]]
+match = "bgra.cpp"
+required = true
+forbid = ["vex", "evex", "post_sse2", "bmi"]
+require_asm_regex = ['baseline_bgra_row', '(?<![a-zA-Z_])bgra_row']
+
+[aarch64]
+
+[[aarch64.tu]]
+match = "bgra.cpp"
+required = true
+require_asm_regex = ['baseline_bgra_row', '(?<![a-zA-Z_])bgra_row', '\btbl\s+v\d+\.16b']

@@ -29,9 +29,10 @@ OBJECT_HEADER_RE = re.compile(
     r"^(?:[^\s:(]+\()?([^\s:()]+\.(?:o|obj))\)?:\s+file format\s+(\S+.*)$"
 )
 
-# Matches function symbol headers in GNU & LLVM objdump:
+# Matches function symbol headers in GNU & LLVM objdump (mangled or demangled):
 #   "0000000000000000 <fn_name>:"
-SYMBOL_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+#   "0000000000000000 <void ns::fn<int>(int)>:"
+SYMBOL_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:\s*$")
 
 # Matches x86_64 disassembly lines with raw hex bytes.
 # Requires a mnemonic token so wrapped GNU continuation lines ("  7c6:\t62 08 ") are ignored.
@@ -528,6 +529,17 @@ def run_decoder_self_test() -> list[str]:
 
 
 @dataclass
+class FunctionReport:
+    """Disassembly and ISA classification summary for a single function."""
+
+    name: str
+    total: int = 0
+    uses_ymm: bool = False
+    counts: dict[str, int] = field(default_factory=dict)
+    samples: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
 class ObjectReport:
     """Disassembly and ISA classification summary for a single object file."""
 
@@ -541,6 +553,7 @@ class ObjectReport:
     symbols: set[str] = field(default_factory=set)
     mnemonics: set[str] = field(default_factory=set)
     asm_lines: list[str] = field(default_factory=list)
+    functions: dict[str, FunctionReport] = field(default_factory=dict)
 
 
 @dataclass
@@ -610,23 +623,27 @@ def parse_disassembly(
 
     objects: dict[str, ObjectReport] = {}
     hashers: dict[str, Any] = {}
+    seen_names: dict[str, int] = {}
     current: ObjectReport | None = None
+    current_fn: FunctionReport | None = None
 
     for line in lines:
         m_obj = OBJECT_HEADER_RE.match(line)
         if m_obj:
-            obj_name = pathlib.Path(m_obj.group(1)).name
+            base_name = pathlib.Path(m_obj.group(1)).name
+            seen_names[base_name] = seen_names.get(base_name, 0) + 1
+            obj_name = base_name if seen_names[base_name] == 1 else f"{base_name}#{seen_names[base_name]}"
             fmt = m_obj.group(2).strip()
-            if obj_name not in objects:
-                objects[obj_name] = ObjectReport(
-                    name=obj_name,
-                    file_format=fmt,
-                    arch=resolved_arch,
-                    counts={k: 0 for k in cats},
-                    samples={k: [] for k in cats},
-                )
-                hashers[obj_name] = hashlib.sha256()
+            objects[obj_name] = ObjectReport(
+                name=obj_name,
+                file_format=fmt,
+                arch=resolved_arch,
+                counts={k: 0 for k in cats},
+                samples={k: [] for k in cats},
+            )
+            hashers[obj_name] = hashlib.sha256()
             current = objects[obj_name]
+            current_fn = None
             continue
 
         if current is None:
@@ -639,6 +656,13 @@ def parse_disassembly(
         if m_sym:
             sym = m_sym.group(1)
             current.symbols.add(sym)
+            if sym not in current.functions:
+                current.functions[sym] = FunctionReport(
+                    name=sym,
+                    counts={k: 0 for k in cats},
+                    samples={k: [] for k in cats},
+                )
+            current_fn = current.functions[sym]
             hashers[current.name].update(f"@{sym}\n".encode("ascii", "replace"))
             continue
 
@@ -651,6 +675,7 @@ def parse_disassembly(
             ops = (m_insn.group(3) or "").strip()
             cls = classify_aarch64(mn, ops)
             display = f"{mn} {ops}".strip()
+            uses_ymm = False
         else:
             raw_bytes = [int(b, 16) for b in m_insn.group(1).strip().split()]
             pfx = m_insn.group(2) or ""
@@ -658,17 +683,26 @@ def parse_disassembly(
             ops = (m_insn.group(4) or "").strip()
             cls = classify_x86(raw_bytes, mn, ops, pfx)
             display = f"{pfx} {mn} {ops}".strip()
+            uses_ymm = bool(YMM_RE.search(ops.lower()))
 
         current.total += 1
         current.mnemonics.add(mn.lower())
         hashers[current.name].update(
             (normalize_insn_for_sig(mn, ops) + "\n").encode("ascii", "replace")
         )
+        if current_fn is not None:
+            current_fn.total += 1
+            if uses_ymm:
+                current_fn.uses_ymm = True
         for k, present in cls.items():
             if present:
                 current.counts[k] += 1
                 if len(current.samples[k]) < 5:
                     current.samples[k].append(display)
+                if current_fn is not None:
+                    current_fn.counts[k] += 1
+                    if len(current_fn.samples[k]) < 5:
+                        current_fn.samples[k].append(display)
 
     archive_h = hashlib.sha256()
     for name in sorted(objects.keys()):
@@ -841,6 +875,10 @@ def audit_archive(
         for cat in rule.get("require", ()):
             if obj.counts.get(cat, 0) == 0:
                 errors.append(f"{obj_name}: missing required {cat} instructions")
+        if rule.get("require_vzeroupper_if_ymm"):
+            for fn in obj.functions.values():
+                if fn.uses_ymm and fn.counts.get("vzeroupper", 0) == 0:
+                    errors.append(f"{obj_name}: {fn.name}: YMM usage without vzeroupper")
         for sym in rule.get("require_symbols", ()):
             if not any(sym in s for s in obj.symbols):
                 errors.append(f"{obj_name}: missing required symbol '{sym}'")
